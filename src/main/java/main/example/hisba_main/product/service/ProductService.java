@@ -2,6 +2,7 @@ package main.example.hisba_main.product.service;
 
 import main.example.hisba_main.brand.dto.BrandResponse;
 import main.example.hisba_main.product.dto.BrandCountStats;
+import main.example.hisba_main.product.dto.BrandProductCountStats;
 import main.example.hisba_main.product.dto.ProductCountStats;
 import main.example.hisba_main.product.dto.ProductCreateRequest;
 import main.example.hisba_main.product.dto.ProductResponse;
@@ -26,6 +27,8 @@ public interface ProductService {
     ProductCountStats countProducts(UUID siteId, Instant from, Instant to);
 
     BrandCountStats countBrands(UUID siteId, Instant from, Instant to);
+
+    List<BrandProductCountStats> countProductsByBrand(UUID siteId, Instant from, Instant to);
 
     ProductResponse getById(UUID productId);
 

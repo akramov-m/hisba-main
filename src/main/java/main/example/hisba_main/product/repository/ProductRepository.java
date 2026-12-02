@@ -48,6 +48,18 @@ public interface ProductRepository extends JpaRepository<Product, UUID> {
                   group by p.brand_id) b""")
     CountStatsView countBrands(@Param("siteId") UUID siteId, @Param("from") Instant from, @Param("to") Instant to);
 
+    @NativeQuery("""
+            select b.id as "brandId", b.name as "name", b.image_url as "imageUrl",
+                   count(*) as "total",
+                   count(*) filter (where p.first_scraped_at >= :from) as "added"
+            from products p
+            join brands b on b.id = p.brand_id
+            where p.site_id = :siteId
+              and p.first_scraped_at < :to
+            group by b.id, b.name, b.image_url""")
+    List<BrandProductCountView> countProductsByBrand(@Param("siteId") UUID siteId, @Param("from") Instant from,
+                                                     @Param("to") Instant to);
+
     @Query("""
             select new main.example.hisba_main.product.dto.ProductResponse(
                 p.id, s.code, s.name, p.name, b.name, p.model, p.category, p.url, p.imageUrl)

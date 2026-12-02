@@ -265,6 +265,8 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   | `GET` | `/api/sites` | `200` `SiteResponse[]` | all sites in the DB, sorted by name (case-insensitive) — the "Marketplace'lar" sidebar section |
   | `GET` | `/api/sites/overview` | `200` `SitesOverviewResponse` | top cards of the main dashboard (all marketplaces), see "sites overview" |
   | `GET` | `/api/sites/{siteId}/brands` | `200` `BrandResponse[]` | brands that have at least one product on this site, sorted by `normalized_name`; unknown site → `[]` |
+  | `GET` | `/api/sites/{siteId}/promotions` | `200` `PromotionPageResponse` | the site page "Aksiyalar" tab: promotions running in the period, see "site promotions and brand stats" |
+  | `GET` | `/api/sites/{siteId}/brands/stats` | `200` `SiteBrandStatsResponse` | the site page "Brendlar" tab, see "site promotions and brand stats" |
   Example: `[{"id":"0193…","name":"Idea","logoUrl":"https://idea.uz/images/logo.svg"}]`. Empty DB → `[]`; no logo → `"logoUrl": null`.
 - **How:** `SiteController.findAll` → `SiteService.findAll` → `SiteRepository.findAllResponses()` — a JPQL
   constructor projection `select new …SiteResponse(s.id, s.name, s.logoUrl) from Site s order by lower(s.name)`.
@@ -349,7 +351,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   `ProductService.create(siteId, brandId, ProductCreateRequest, scrapedAt)` → new UUID (site set via
   `SiteService.getReference`, brand via `BrandService.getReference` when `brandId != null` — never their repositories), `ProductService.getReference(id)` for
   `ProductPriceHistoryService`, `ProductService.findBrandsBySiteId(siteId)` → `List<BrandResponse>` (read-only, used by
-  `GET /api/sites/{siteId}/brands`), `ProductService.countAll()` (all products of all sites, overview card), `ProductService.findResponsesByIds(ids)` (one query, used by the promotions list).
+  `GET /api/sites/{siteId}/brands`), `ProductService.countAll()` (all products of all sites, overview card), `ProductService.findResponsesByIds(ids)` (one query, used by the promotions list), `ProductService.countProductsByBrand(siteId, from, to)` (brand tab).
 - **Statistics (read-only, used by the site dashboard):**
   - `ProductService.countProducts(siteId, from, to)` → `ProductCountStats { total, added }` — products with
     `first_scraped_at < to`; `added` = those with `first_scraped_at >= from`.
@@ -567,7 +569,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   |---|---|---|---|
   | `GET` | `/api/promotions` | `siteId`, `brandId`, `q` (substring of the product name, case-insensitive), `minDiscount` (0–100), `sort` = `DISCOUNT` (default, desc) / `NEWEST` (start desc) / `PRICE_ASC` / `PRICE_DESC`, `page` (0-based, default 0), `size` (1–100, default 20) | `200` `PromotionPageResponse { items, page, size, totalElements, totalPages }`; invalid paging/discount/sort → `400` |
   | `GET` | `/api/promotions/{promotionId}` | — | `200` `PromotionDetailsResponse`; unknown id or a row that is not on sale → `404` |
-- **List item** `PromotionResponse { id, product: ProductResponse, site: SiteResponse, price: PromotionPrice, startedAt }`,
+- **List item** `PromotionResponse { id, product: ProductResponse, site: SiteResponse, price: PromotionPrice, startedAt, status, endedAt }` (`status` is always `ACTIVE` and `endedAt` `null` in this list; the site promotions tab also returns ended ones),
   `PromotionPrice { scrapedAt, amount, oldAmount, discountPercent, currency, availability }` — the latest observation;
   `discountPercent` is the **effective** discount (site percent, or computed from `oldAmount`, 2 decimals).
 - **Details** `PromotionDetailsResponse` (everything the AI needs in one call):
@@ -877,6 +879,55 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 - **Tests:** `SiteDashboardServiceImplTest` (cards + chart in one response, percentages, missing days, 404),
   `DashboardPeriodResolverImplTest` (defaults, time zone bounds, validation). SQL verified against PostgreSQL.
 
+### site promotions and brand stats (part of the `site` feature)
+- **Purpose:** the "Aksiyalar" and "Brendlar" tabs of one marketplace page. Both use the page's period selector (7 / 30 / 90
+  days) with the same `from` / `to` local dates as the site dashboard (`DashboardPeriodResolver`, default last 30 days,
+  `Asia/Tashkent`; period `[start, end)`).
+- **Endpoints** (public, like the rest of `/api/sites`):
+  | Method | Path | Query | Response |
+  |---|---|---|---|
+  | `GET` | `/api/sites/{siteId}/promotions` | `from`, `to` (ISO dates), `status` (`ACTIVE`/`ENDED`, optional), `brandId`, `q`, `minDiscount`, `sort` (`DISCOUNT` default / `NEWEST` / `PRICE_ASC` / `PRICE_DESC`), `page` (0), `size` (1–100, 20) | `200` `PromotionPageResponse` (same items as `/api/promotions`, with `status` and `endedAt`); unknown site → `404`; invalid period/paging → `400` |
+  | `GET` | `/api/sites/{siteId}/brands/stats` | `from`, `to` (ISO dates) | `200` `SiteBrandStatsResponse`; unknown site → `404` |
+- **Site promotions — what is returned:** every promotion (run of consecutive on-sale observations, id = start row, see
+  "promotions") of the site that was **running at some moment of the period**: it started before the period end and did
+  not end before the period start. So a promotion that started before the period and still runs, or ended inside it, is
+  included. `status`: `ACTIVE` = still on sale at the period end (`endedAt = null`), `ENDED` = ended inside the period
+  (`endedAt` = the first not-on-sale observation). `price` = the last on-sale observation of the run before the period end
+  (for an ended promotion: its last promotional price); `discountPercent` is the effective one. `minDiscount` and the
+  sorts use that price.
+- **Site promotions — how:** `SiteController.findPromotions` → `SiteDashboardService.getPromotions` (site 404 check,
+  period) → `PromotionService.findBySite(siteId, start, end, status, filter)` → `ProductPriceHistoryRepository.findSitePromotions`
+  (native SQL, constant `SITE_PROMOTIONS`): all rows of the site before `end` get the "on sale" flag and the previous row's
+  flag (`LAG`); only the **change rows** (sale starts and sale ends) are kept, and `LEAD` gives each start its end; starts
+  overlapping the period are joined to their last on-sale row (`LATERAL … LIMIT 1` on `(product_id, scraped_at)`). The total
+  comes from `count(*) over ()` in the same query; `countSitePromotions` runs only for a page after the last one.
+  *Why change rows:* grouping every run (also the not-on-sale ones) aggregated ~230 000 groups for OpenShop (~830 ms); with
+  change rows only ~14 000 rows are windowed (~300 ms for 284 000 price rows). *Why the whole history and not only the
+  period:* a promotion running in the period may have started long before it.
+- **Brand stats — what is returned:** `SiteBrandStatsResponse { siteId, from, to, zone, brands: [BrandStats] }`, one item per
+  brand that has a product on the site first seen before the period end, sorted by products desc, then name:
+  | JSON | Rule |
+  |---|---|
+  | `brand { id, name, imageUrl }` | the brand |
+  | `products { total, added }` | the site's products of the brand first seen before `end` / within the period (`first_scraped_at`) |
+  | `onSale { count, sharePercent }` | products whose latest observation before `end` is on sale; share of `products.total` |
+  | `averageDiscountPercent` | average effective discount of those on-sale products, 1 decimal, `null` if none |
+  | `priceChanges { total, up, down }` | same rule as the dashboard card, per brand |
+  | `promotionsStarted` | observations in the period that are on sale while the previous one was not (a new promotion started) |
+  | `outOfStock { count, sharePercent }` | latest availability `OUT_OF_STOCK`; share of `products.total` |
+  Products without a brand are not listed. Brands without price data get zeros.
+- **Brand stats — how:** `SiteDashboardService.getBrandStats` combines three grouped queries, each in its owning service
+  (rule 3.3): `ProductService.countProductsByBrand` (`products` joined to `brands` for the name),
+  `ProductPriceHistoryService.getBrandPriceSnapshot` (latest row per product, `GROUP BY brand_id`) and
+  `getBrandPriceActivity` (period rows + the last row before the period, `LAG` of amount and on-sale flag, `GROUP BY brand_id`).
+  Measured: Alif Shop ~0.2 s, OpenShop (246 brands, 284 000 price rows) ~0.5 s.
+  *Why one list without paging:* a site has at most a few hundred brands; the tab shows and sorts them all.
+  *Why in `site`:* both tabs are views of one site with no table of their own (no new feature packages).
+- **Tests:** `PromotionServiceImplTest` (`findBySite`: status from `endedAt`, total from the window, count after the last
+  page), `SiteDashboardServiceImplTest` (brand stats combination, order, missing data, 404, period passed through). Verified
+  against PostgreSQL: OpenShop 30 days → 5 310 promotions (164 active = the overview ranking), `ENDED` filter, paging past
+  the end, `size` 500 → `400`, unknown site → `404`.
+
 ### sites overview (part of the `site` feature)
 - **Path:** `GET /api/sites/overview` (no parameters) → `200` `SitesOverviewResponse`
 - **Purpose:** the four cards at the top of the main dashboard, over **all** marketplaces:
@@ -1155,6 +1206,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 
 | Date | Decision | Why |
 |---|---|---|
+| 2026-12-03 | Site page tabs: `GET /api/sites/{siteId}/promotions` (promotions running in the period, `ACTIVE`/`ENDED`, filters + sort + paging) and `GET /api/sites/{siteId}/brands/stats` (per brand: products, on sale, average discount, price changes, promotions started, out of stock); `PromotionResponse` gains `status` and `endedAt` | The marketplace page tabs "Aksiyalar" and "Brendlar" use the page period selector; promotions are found from sale start/end change rows only, which keeps the query ~300 ms on the largest site |
 | 2026-11-27 | Feature-based package structure (`<feature>/{entity,dto,controller,repository,service}`) | All code for one feature lives in one place; structure stays organized as the project grows |
 | 2026-11-27 | Every rule and feature is documented in `AGENTS.md` as "what / how / why" | Decisions and logic are documented so new developers or agents understand them quickly |
 | 2026-11-27 | `AGENTS.md` is written in English | Project documentation language standard |

@@ -92,6 +92,136 @@ public interface ProductPriceHistoryRepository extends JpaRepository<ProductPric
                                @Param("brandId") UUID brandId, @Param("q") String q,
                                @Param("minDiscount") BigDecimal minDiscount);
 
+    String SITE_PROMOTIONS = """
+            with observed as (
+                select h.id, h.product_id, h.scraped_at,
+                       coalesce(h.discount_percent > 0 or h.old_amount > h.amount, false) as on_sale,
+                       lag(coalesce(h.discount_percent > 0 or h.old_amount > h.amount, false))
+                           over (partition by h.product_id order by h.scraped_at) as previous_on_sale
+                from products_price_history h
+                join products p on p.id = h.product_id
+                where p.site_id = :siteId
+                  and h.scraped_at < :to
+                  and (cast(:brandId as uuid) is null or p.brand_id = cast(:brandId as uuid))
+                  and (:q = '' or strpos(lower(p.name), lower(:q)) > 0)
+            ),
+            changes as (
+                select o.id, o.product_id, o.scraped_at, o.on_sale,
+                       lead(o.scraped_at) over (partition by o.product_id order by o.scraped_at) as next_change_at
+                from observed o
+                where o.on_sale <> coalesce(o.previous_on_sale, false)
+            ),
+            promotions as (
+                select c.id as promotion_id, c.product_id, c.scraped_at as started_at,
+                       c.next_change_at as ended_at, l.scraped_at as last_seen_at, l.amount, l.old_amount,
+                       l.currency, l.availability, d.discount
+                from changes c
+                cross join lateral (select h.scraped_at, h.amount, h.old_amount, h.discount_percent, h.currency,
+                                           h.availability
+                                    from products_price_history h
+                                    where h.product_id = c.product_id
+                                      and h.scraped_at < coalesce(c.next_change_at, :to)
+                                    order by h.scraped_at desc
+                                    limit 1) l
+                cross join lateral (select case
+                                               when l.discount_percent > 0 then l.discount_percent
+                                               when l.old_amount > l.amount
+                                                   then round((l.old_amount - l.amount) * 100 / l.old_amount, 2)
+                                           end as discount) d
+                where c.on_sale
+                  and (c.next_change_at is null or c.next_change_at >= :from)
+                  and (:status = '' or (:status = 'ACTIVE') = (c.next_change_at is null))
+                  and d.discount >= :minDiscount
+            )
+            """;
+
+    @NativeQuery(SITE_PROMOTIONS + """
+            select o.promotion_id as "promotionId", o.product_id as "productId", cast(:siteId as uuid) as "siteId",
+                   o.started_at as "startedAt", o.ended_at as "endedAt", o.last_seen_at as "lastSeenAt",
+                   o.amount as "amount", o.old_amount as "oldAmount", o.discount as "discountPercent",
+                   o.currency as "currency", o.availability as "availability", count(*) over () as "total"
+            from promotions o
+            order by case when :sort = 'DISCOUNT' then o.discount end desc nulls last,
+                     case when :sort = 'NEWEST' then o.started_at end desc nulls last,
+                     case when :sort = 'PRICE_ASC' then o.amount end asc nulls last,
+                     case when :sort = 'PRICE_DESC' then o.amount end desc nulls last,
+                     o.discount desc, o.product_id, o.started_at
+            limit :limit offset :offset""")
+    List<PeriodPromotionView> findSitePromotions(@Param("siteId") UUID siteId, @Param("from") Instant from,
+                                                 @Param("to") Instant to, @Param("brandId") UUID brandId,
+                                                 @Param("q") String q, @Param("minDiscount") BigDecimal minDiscount,
+                                                 @Param("status") String status, @Param("sort") String sort,
+                                                 @Param("limit") int limit, @Param("offset") long offset);
+
+    @NativeQuery(SITE_PROMOTIONS + "select count(*) from promotions")
+    long countSitePromotions(@Param("siteId") UUID siteId, @Param("from") Instant from, @Param("to") Instant to,
+                             @Param("brandId") UUID brandId, @Param("q") String q,
+                             @Param("minDiscount") BigDecimal minDiscount, @Param("status") String status);
+
+    @NativeQuery("""
+            select p.brand_id as "brandId",
+                   count(*) as "pricedProducts",
+                   count(d.discount) as "onSaleProducts",
+                   avg(d.discount) as "averageDiscountPercent",
+                   count(*) filter (where l.availability = 'OUT_OF_STOCK') as "outOfStockProducts"
+            from products p
+            join lateral (select h.amount, h.old_amount, h.discount_percent, h.availability
+                          from products_price_history h
+                          where h.product_id = p.id
+                            and h.scraped_at < :at
+                          order by h.scraped_at desc
+                          limit 1) l on true
+            cross join lateral (select case
+                                           when l.discount_percent > 0 then l.discount_percent
+                                           when l.old_amount > l.amount
+                                               then (l.old_amount - l.amount) * 100 / l.old_amount
+                                       end as discount) d
+            where p.site_id = :siteId
+              and p.brand_id is not null
+            group by p.brand_id""")
+    List<BrandPriceSnapshotView> findBrandPriceSnapshot(@Param("siteId") UUID siteId, @Param("at") Instant at);
+
+    @NativeQuery("""
+            with period_rows as (
+                select h.product_id, p.brand_id, h.amount, h.scraped_at,
+                       coalesce(h.discount_percent > 0 or h.old_amount > h.amount, false) as on_sale
+                from products_price_history h
+                join products p on p.id = h.product_id
+                where p.site_id = :siteId
+                  and p.brand_id is not null
+                  and h.scraped_at >= :from
+                  and h.scraped_at < :to
+            ),
+            previous_rows as (
+                select p.id as product_id, p.brand_id, b.amount, b.scraped_at,
+                       coalesce(b.discount_percent > 0 or b.old_amount > b.amount, false) as on_sale
+                from products p
+                join lateral (select h.amount, h.old_amount, h.discount_percent, h.scraped_at
+                              from products_price_history h
+                              where h.product_id = p.id
+                                and h.scraped_at < :from
+                              order by h.scraped_at desc
+                              limit 1) b on true
+                where p.site_id = :siteId
+                  and p.brand_id is not null
+            ),
+            ordered as (
+                select r.brand_id, r.scraped_at, r.amount, r.on_sale,
+                       lag(r.amount) over w as previous_amount,
+                       lag(r.on_sale) over w as previous_on_sale
+                from (select * from period_rows union all select * from previous_rows) r
+                window w as (partition by r.product_id order by r.scraped_at)
+            )
+            select o.brand_id as "brandId",
+                   count(*) filter (where o.amount > o.previous_amount) as "up",
+                   count(*) filter (where o.amount < o.previous_amount) as "down",
+                   count(*) filter (where o.on_sale and not coalesce(o.previous_on_sale, false)) as "promotionsStarted"
+            from ordered o
+            where o.scraped_at >= :from
+            group by o.brand_id""")
+    List<BrandPriceActivityView> findBrandPriceActivity(@Param("siteId") UUID siteId, @Param("from") Instant from,
+                                                        @Param("to") Instant to);
+
     @Query("""
             select h.product.id as productId, h.product.site.id as siteId
             from ProductPriceHistory h

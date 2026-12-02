@@ -1,16 +1,26 @@
 package main.example.hisba_main.site.service.impl;
 
+import main.example.hisba_main.brand.dto.BrandResponse;
 import main.example.hisba_main.brand.service.BrandService;
 import main.example.hisba_main.common.exception.NotFoundException;
 import main.example.hisba_main.product.dto.BrandCountStats;
+import main.example.hisba_main.product.dto.BrandProductCountStats;
 import main.example.hisba_main.product.dto.ProductCountStats;
 import main.example.hisba_main.product.service.ProductService;
+import main.example.hisba_main.productpricehistory.dto.BrandPriceActivityStats;
+import main.example.hisba_main.productpricehistory.dto.BrandPriceSnapshotStats;
 import main.example.hisba_main.productpricehistory.dto.DailyPromotionStats;
 import main.example.hisba_main.productpricehistory.dto.PriceChangeStats;
 import main.example.hisba_main.productpricehistory.dto.PriceSnapshotStats;
+import main.example.hisba_main.productpricehistory.dto.PromotionFilter;
+import main.example.hisba_main.productpricehistory.dto.PromotionPageResponse;
+import main.example.hisba_main.productpricehistory.dto.PromotionStatus;
 import main.example.hisba_main.productpricehistory.dto.SitePromotionStats;
 import main.example.hisba_main.productpricehistory.service.ProductPriceHistoryService;
+import main.example.hisba_main.productpricehistory.service.PromotionService;
 import main.example.hisba_main.site.dto.DashboardPeriod;
+import main.example.hisba_main.site.dto.SiteBrandStatsResponse;
+import main.example.hisba_main.site.dto.SiteBrandStatsResponse.BrandStats;
 import main.example.hisba_main.site.dto.SiteDashboardResponse;
 import main.example.hisba_main.site.dto.SiteResponse;
 import main.example.hisba_main.site.dto.SitesOverviewResponse;
@@ -45,6 +55,7 @@ class SiteDashboardServiceImplTest {
     private BrandService brandService;
     private ProductService productService;
     private ProductPriceHistoryService priceHistoryService;
+    private PromotionService promotionService;
     private SiteDashboardServiceImpl service;
 
     @BeforeEach
@@ -53,11 +64,12 @@ class SiteDashboardServiceImplTest {
         brandService = mock(BrandService.class);
         productService = mock(ProductService.class);
         priceHistoryService = mock(ProductPriceHistoryService.class);
+        promotionService = mock(PromotionService.class);
         DashboardPeriodResolver resolver = mock(DashboardPeriodResolver.class);
         when(resolver.resolve(null, null)).thenReturn(PERIOD);
         when(siteService.existsById(SITE_ID)).thenReturn(true);
         service = new SiteDashboardServiceImpl(siteService, brandService, productService, priceHistoryService, resolver,
-                Clock.fixed(NOW, ZoneOffset.UTC));
+                Clock.fixed(NOW, ZoneOffset.UTC), promotionService);
     }
 
     @Test
@@ -156,5 +168,54 @@ class SiteDashboardServiceImplTest {
                 631, 1800, new BigDecimal("35.1"), new BigDecimal("14.0")));
         assertThat(ranking.get(3)).isEqualTo(new PromotionRank(4, empty.id(), "Books", null, 0, 0,
                 new BigDecimal("0.0"), null));
+    }
+    @Test
+    void brandStats_combinesCountsSnapshotAndActivityPerBrand() {
+        BrandResponse samsung = new BrandResponse(UUID.randomUUID(), "Samsung", "https://img/samsung.png");
+        BrandResponse apple = new BrandResponse(UUID.randomUUID(), "apple", null);
+        BrandResponse lg = new BrandResponse(UUID.randomUUID(), "LG", null);
+        when(productService.countProductsByBrand(SITE_ID, PERIOD.start(), PERIOD.end())).thenReturn(List.of(
+                new BrandProductCountStats(lg, 40, 0),
+                new BrandProductCountStats(samsung, 200, 12),
+                new BrandProductCountStats(apple, 40, 3)));
+        when(priceHistoryService.getBrandPriceSnapshot(SITE_ID, PERIOD.end())).thenReturn(List.of(
+                new BrandPriceSnapshotStats(samsung.id(), 198, 50, new BigDecimal("12.345"), 8)));
+        when(priceHistoryService.getBrandPriceActivity(SITE_ID, PERIOD.start(), PERIOD.end())).thenReturn(List.of(
+                new BrandPriceActivityStats(samsung.id(), 30, 20, 9)));
+
+        SiteBrandStatsResponse response = service.getBrandStats(SITE_ID, null, null);
+
+        assertThat(response.from()).isEqualTo(PERIOD.from());
+        assertThat(response.brands()).extracting(stats -> stats.brand().name())
+                .containsExactly("Samsung", "apple", "LG");
+        BrandStats first = response.brands().getFirst();
+        assertThat(first.products()).isEqualTo(new SiteDashboardResponse.CountWithAdded(200, 12));
+        assertThat(first.onSale()).isEqualTo(new SiteDashboardResponse.CountWithShare(50, new BigDecimal("25.0")));
+        assertThat(first.averageDiscountPercent()).isEqualByComparingTo("12.3");
+        assertThat(first.priceChanges()).isEqualTo(new SiteDashboardResponse.PriceChanges(50, 30, 20));
+        assertThat(first.promotionsStarted()).isEqualTo(9);
+        assertThat(first.outOfStock()).isEqualTo(new SiteDashboardResponse.CountWithShare(8, new BigDecimal("4.0")));
+        BrandStats quiet = response.brands().get(2);
+        assertThat(quiet.onSale().count()).isZero();
+        assertThat(quiet.averageDiscountPercent()).isNull();
+        assertThat(quiet.priceChanges().total()).isZero();
+    }
+
+    @Test
+    void promotionsAndBrandStats_unknownSite_isNotFound() {
+        UUID unknown = UUID.randomUUID();
+        assertThatThrownBy(() -> service.getBrandStats(unknown, null, null)).isInstanceOf(NotFoundException.class);
+        assertThatThrownBy(() -> service.getPromotions(unknown, null, null, null, null))
+                .isInstanceOf(NotFoundException.class);
+    }
+
+    @Test
+    void promotions_passPeriodBoundsToPromotionService() {
+        PromotionFilter filter = new PromotionFilter(SITE_ID, null, null, null, null, 0, 20);
+        PromotionPageResponse expected = new PromotionPageResponse(List.of(), 0, 20, 0, 0);
+        when(promotionService.findBySite(SITE_ID, PERIOD.start(), PERIOD.end(), PromotionStatus.ACTIVE, filter))
+                .thenReturn(expected);
+
+        assertThat(service.getPromotions(SITE_ID, null, null, PromotionStatus.ACTIVE, filter)).isSameAs(expected);
     }
 }

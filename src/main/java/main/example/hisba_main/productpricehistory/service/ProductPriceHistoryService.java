@@ -1,5 +1,7 @@
 package main.example.hisba_main.productpricehistory.service;
 
+import main.example.hisba_main.productpricehistory.dto.BrandPriceActivityStats;
+import main.example.hisba_main.productpricehistory.dto.BrandPriceSnapshotStats;
 import main.example.hisba_main.productpricehistory.dto.DailyPromotionStats;
 import main.example.hisba_main.productpricehistory.dto.PriceObservation;
 import main.example.hisba_main.productpricehistory.dto.ProductObservations;
@@ -28,6 +30,10 @@ public interface ProductPriceHistoryService {
     PriceChangeStats countAllPriceChanges(Instant from, Instant to);
 
     List<SitePromotionStats> getPromotionsBySite(Instant at);
+
+    List<BrandPriceSnapshotStats> getBrandPriceSnapshot(UUID siteId, Instant at);
+
+    List<BrandPriceActivityStats> getBrandPriceActivity(UUID siteId, Instant from, Instant to);
 
     List<DailyPromotionStats> getDailyPromotions(UUID siteId, Instant from, Instant to, ZoneId zone);
 

@@ -17,6 +17,7 @@ import main.example.hisba_main.productpricehistory.dto.PromotionResponse;
 import main.example.hisba_main.productpricehistory.dto.PromotionSort;
 import main.example.hisba_main.productpricehistory.dto.PromotionStatus;
 import main.example.hisba_main.productpricehistory.entity.Availability;
+import main.example.hisba_main.productpricehistory.repository.PeriodPromotionView;
 import main.example.hisba_main.productpricehistory.repository.PriceRowOwnerView;
 import main.example.hisba_main.productpricehistory.repository.ProductPriceHistoryRepository;
 import main.example.hisba_main.productpricehistory.repository.PromotionView;
@@ -56,6 +57,48 @@ public class PromotionServiceImpl implements PromotionService {
 
     @Override
     public PromotionPageResponse findActive(PromotionFilter filter) {
+        Query query = query(filter);
+        Instant now = clock.instant();
+
+        long total = productPriceHistoryRepository.countActivePromotions(now, filter.siteId(), filter.brandId(),
+                query.q(), query.minDiscount());
+        List<PromotionView> views = total == 0 ? List.of()
+                : productPriceHistoryRepository.findActivePromotions(now, filter.siteId(), filter.brandId(),
+                query.q(), query.minDiscount(), query.sort().name(), filter.size(), query.offset());
+
+        Map<UUID, ProductResponse> products = productsById(views);
+        Map<UUID, SiteResponse> sites = sitesById();
+        List<PromotionResponse> items = views.stream()
+                .map(view -> toResponse(view, products, sites, PromotionStatus.ACTIVE, null))
+                .toList();
+        return page(items, filter, total);
+    }
+
+    @Override
+    public PromotionPageResponse findBySite(UUID siteId, Instant from, Instant to, PromotionStatus status,
+                                            PromotionFilter filter) {
+        Query query = query(filter);
+        String statusName = status == null ? "" : status.name();
+
+        List<PeriodPromotionView> views = productPriceHistoryRepository.findSitePromotions(siteId, from, to,
+                filter.brandId(), query.q(), query.minDiscount(), statusName, query.sort().name(), filter.size(),
+                query.offset());
+        long total = !views.isEmpty() ? views.getFirst().getTotal()
+                : filter.page() == 0 ? 0
+                : productPriceHistoryRepository.countSitePromotions(siteId, from, to, filter.brandId(), query.q(),
+                query.minDiscount(), statusName);
+
+        Map<UUID, ProductResponse> products = productsById(views);
+        Map<UUID, SiteResponse> sites = sitesById();
+        List<PromotionResponse> items = views.stream()
+                .map(view -> toResponse(view, products, sites,
+                        view.getEndedAt() == null ? PromotionStatus.ACTIVE : PromotionStatus.ENDED,
+                        view.getEndedAt()))
+                .toList();
+        return page(items, filter, total);
+    }
+
+    private static Query query(PromotionFilter filter) {
         if (filter.page() < 0) {
             throw new BadRequestException("page must not be negative");
         }
@@ -66,29 +109,28 @@ public class PromotionServiceImpl implements PromotionService {
         if (minDiscount.signum() < 0 || minDiscount.compareTo(HUNDRED) > 0) {
             throw new BadRequestException("minDiscount must be between 0 and 100");
         }
-        String q = filter.q() == null ? "" : filter.q().trim();
-        PromotionSort sort = filter.sort() == null ? PromotionSort.DISCOUNT : filter.sort();
-        Instant now = clock.instant();
+        return new Query(filter.q() == null ? "" : filter.q().trim(), minDiscount,
+                filter.sort() == null ? PromotionSort.DISCOUNT : filter.sort(),
+                (long) filter.page() * filter.size());
+    }
 
-        long total = productPriceHistoryRepository.countActivePromotions(now, filter.siteId(), filter.brandId(), q,
-                minDiscount);
-        List<PromotionView> views = total == 0 ? List.of()
-                : productPriceHistoryRepository.findActivePromotions(now, filter.siteId(), filter.brandId(), q,
-                minDiscount, sort.name(), filter.size(), (long) filter.page() * filter.size());
-
-        Map<UUID, ProductResponse> products = productService
-                .findResponsesByIds(views.stream().map(PromotionView::getProductId).toList()).stream()
+    private Map<UUID, ProductResponse> productsById(List<? extends PromotionView> views) {
+        return productService
+                .findResponsesByIds(views.stream().map(PromotionView::getProductId).distinct().toList()).stream()
                 .collect(Collectors.toMap(ProductResponse::id, Function.identity()));
-        Map<UUID, SiteResponse> sites = sitesById();
+    }
 
-        List<PromotionResponse> items = views.stream()
-                .map(view -> new PromotionResponse(view.getPromotionId(), products.get(view.getProductId()),
-                        sites.get(view.getSiteId()),
-                        new PromotionPrice(view.getLastSeenAt(), view.getAmount(), view.getOldAmount(),
-                                view.getDiscountPercent(), view.getCurrency(),
-                                Availability.valueOf(view.getAvailability())),
-                        view.getStartedAt()))
-                .toList();
+    private static PromotionResponse toResponse(PromotionView view, Map<UUID, ProductResponse> products,
+                                                Map<UUID, SiteResponse> sites, PromotionStatus status,
+                                                Instant endedAt) {
+        return new PromotionResponse(view.getPromotionId(), products.get(view.getProductId()),
+                sites.get(view.getSiteId()),
+                new PromotionPrice(view.getLastSeenAt(), view.getAmount(), view.getOldAmount(),
+                        view.getDiscountPercent(), view.getCurrency(), Availability.valueOf(view.getAvailability())),
+                view.getStartedAt(), status, endedAt);
+    }
+
+    private static PromotionPageResponse page(List<PromotionResponse> items, PromotionFilter filter, long total) {
         int totalPages = (int) ((total + filter.size() - 1) / filter.size());
         return new PromotionPageResponse(items, filter.page(), filter.size(), total, totalPages);
     }
@@ -184,6 +226,9 @@ public class PromotionServiceImpl implements PromotionService {
 
     private Map<UUID, SiteResponse> sitesById() {
         return siteService.findAll().stream().collect(Collectors.toMap(SiteResponse::id, Function.identity()));
+    }
+
+    private record Query(String q, BigDecimal minDiscount, PromotionSort sort, long offset) {
     }
 
     private static NotFoundException notFound(UUID promotionId) {

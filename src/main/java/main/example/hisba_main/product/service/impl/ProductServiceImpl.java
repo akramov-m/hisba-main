@@ -7,6 +7,7 @@ import main.example.hisba_main.brand.service.BrandService;
 import main.example.hisba_main.common.exception.BadRequestException;
 import main.example.hisba_main.common.exception.NotFoundException;
 import main.example.hisba_main.product.dto.BrandCountStats;
+import main.example.hisba_main.product.dto.BrandProductCountStats;
 import main.example.hisba_main.product.dto.ProductCountStats;
 import main.example.hisba_main.product.dto.ProductCreateRequest;
 import main.example.hisba_main.product.dto.ProductResponse;
@@ -84,6 +85,15 @@ public class ProductServiceImpl implements ProductService {
     public BrandCountStats countBrands(UUID siteId, Instant from, Instant to) {
         CountStatsView view = productRepository.countBrands(siteId, from, to);
         return new BrandCountStats(view.getTotal(), view.getAdded());
+    }
+
+    @Override
+    public List<BrandProductCountStats> countProductsByBrand(UUID siteId, Instant from, Instant to) {
+        return productRepository.countProductsByBrand(siteId, from, to).stream()
+                .map(view -> new BrandProductCountStats(
+                        new BrandResponse(view.getBrandId(), view.getName(), view.getImageUrl()),
+                        view.getTotal(), view.getAdded()))
+                .toList();
     }
 
     @Override

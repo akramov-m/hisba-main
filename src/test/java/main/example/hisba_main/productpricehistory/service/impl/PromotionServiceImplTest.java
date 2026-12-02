@@ -8,11 +8,13 @@ import main.example.hisba_main.productpricehistory.dto.PriceObservation;
 import main.example.hisba_main.productpricehistory.dto.PromotionDetailsResponse;
 import main.example.hisba_main.productpricehistory.dto.PromotionFilter;
 import main.example.hisba_main.productpricehistory.dto.PromotionPageResponse;
+import main.example.hisba_main.productpricehistory.dto.PromotionResponse;
 import main.example.hisba_main.productpricehistory.dto.PromotionSort;
 import main.example.hisba_main.productpricehistory.dto.PromotionStatus;
 import main.example.hisba_main.productpricehistory.entity.Availability;
 import main.example.hisba_main.productpricehistory.repository.PriceRowOwnerView;
 import main.example.hisba_main.productpricehistory.repository.ProductPriceHistoryRepository;
+import main.example.hisba_main.productpricehistory.repository.PeriodPromotionView;
 import main.example.hisba_main.productpricehistory.repository.PromotionView;
 import main.example.hisba_main.site.dto.SiteResponse;
 import main.example.hisba_main.site.service.SiteService;
@@ -151,7 +153,43 @@ class PromotionServiceImplTest {
             assertThat(item.product()).isEqualTo(PRODUCT);
             assertThat(item.site()).isEqualTo(SITE);
             assertThat(item.price().availability()).isEqualTo(Availability.IN_STOCK);
+            assertThat(item.status()).isEqualTo(PromotionStatus.ACTIVE);
+            assertThat(item.endedAt()).isNull();
         });
+    }
+
+    @Test
+    void findBySite_usesWindowTotalAndStatusFromEndedAt() {
+        Instant from = NOW.minus(Duration.ofDays(30));
+        Instant endedAt = NOW.minus(Duration.ofDays(2));
+        PeriodPromotionView ended = periodView(endedAt, 7);
+        PeriodPromotionView active = periodView(null, 7);
+        when(repository.findSitePromotions(SITE_ID, from, NOW, null, "", BigDecimal.ZERO, "", "NEWEST", 20, 0L))
+                .thenReturn(List.of(ended, active));
+
+        PromotionPageResponse page = service.findBySite(SITE_ID, from, NOW, null,
+                new PromotionFilter(SITE_ID, null, null, null, PromotionSort.NEWEST, 0, 20));
+
+        assertThat(page.totalElements()).isEqualTo(7);
+        assertThat(page.items()).extracting(PromotionResponse::status)
+                .containsExactly(PromotionStatus.ENDED, PromotionStatus.ACTIVE);
+        assertThat(page.items().getFirst().endedAt()).isEqualTo(endedAt);
+        verify(repository, never()).countSitePromotions(any(), any(), any(), any(), anyString(), any(), anyString());
+    }
+
+    @Test
+    void findBySite_pageAfterTheLast_countsSeparately() {
+        Instant from = NOW.minus(Duration.ofDays(7));
+        when(repository.findSitePromotions(SITE_ID, from, NOW, null, "", BigDecimal.ZERO, "ENDED", "DISCOUNT", 20,
+                100L)).thenReturn(List.of());
+        when(repository.countSitePromotions(SITE_ID, from, NOW, null, "", BigDecimal.ZERO, "ENDED")).thenReturn(12L);
+
+        PromotionPageResponse page = service.findBySite(SITE_ID, from, NOW, PromotionStatus.ENDED,
+                new PromotionFilter(SITE_ID, null, null, null, null, 5, 20));
+
+        assertThat(page.items()).isEmpty();
+        assertThat(page.totalElements()).isEqualTo(12);
+        assertThat(page.totalPages()).isEqualTo(1);
     }
 
     @Test
@@ -162,6 +200,17 @@ class PromotionServiceImplTest {
                 .isInstanceOf(BadRequestException.class);
         verify(repository, never()).findActivePromotions(any(), any(), any(), anyString(), any(), anyString(),
                 anyInt(), anyLong());
+    }
+
+    private static PeriodPromotionView periodView(Instant endedAt, long total) {
+        PeriodPromotionView view = mock(PeriodPromotionView.class);
+        when(view.getPromotionId()).thenReturn(UUID.randomUUID());
+        when(view.getProductId()).thenReturn(PRODUCT_ID);
+        when(view.getSiteId()).thenReturn(SITE_ID);
+        when(view.getAvailability()).thenReturn("IN_STOCK");
+        when(view.getEndedAt()).thenReturn(endedAt);
+        when(view.getTotal()).thenReturn(total);
+        return view;
     }
 
     private static PromotionFilter filter(int page, int size, BigDecimal minDiscount) {

@@ -11,6 +11,8 @@ public record PromotionResponse(
         ProductResponse product,
         SiteResponse site,
         PromotionPrice price,
-        Instant startedAt
+        Instant startedAt,
+        PromotionStatus status,
+        Instant endedAt
 ) {
 }

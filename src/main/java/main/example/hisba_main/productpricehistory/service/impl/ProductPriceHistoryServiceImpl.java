@@ -5,6 +5,8 @@ import lombok.extern.slf4j.Slf4j;
 import main.example.hisba_main.common.exception.BadRequestException;
 import main.example.hisba_main.common.exception.NotFoundException;
 import main.example.hisba_main.product.service.ProductService;
+import main.example.hisba_main.productpricehistory.dto.BrandPriceActivityStats;
+import main.example.hisba_main.productpricehistory.dto.BrandPriceSnapshotStats;
 import main.example.hisba_main.productpricehistory.dto.DailyPromotionStats;
 import main.example.hisba_main.productpricehistory.dto.PriceChangeStats;
 import main.example.hisba_main.productpricehistory.dto.PriceObservation;
@@ -95,6 +97,22 @@ public class ProductPriceHistoryServiceImpl implements ProductPriceHistoryServic
         return productPriceHistoryRepository.findPromotionsBySite(at).stream()
                 .map(view -> new SitePromotionStats(view.getSiteId(), view.getPricedProducts(),
                         view.getOnSaleProducts(), view.getAverageDiscountPercent()))
+                .toList();
+    }
+
+    @Override
+    public List<BrandPriceSnapshotStats> getBrandPriceSnapshot(UUID siteId, Instant at) {
+        return productPriceHistoryRepository.findBrandPriceSnapshot(siteId, at).stream()
+                .map(view -> new BrandPriceSnapshotStats(view.getBrandId(), view.getPricedProducts(),
+                        view.getOnSaleProducts(), view.getAverageDiscountPercent(), view.getOutOfStockProducts()))
+                .toList();
+    }
+
+    @Override
+    public List<BrandPriceActivityStats> getBrandPriceActivity(UUID siteId, Instant from, Instant to) {
+        return productPriceHistoryRepository.findBrandPriceActivity(siteId, from, to).stream()
+                .map(view -> new BrandPriceActivityStats(view.getBrandId(), view.getUp(), view.getDown(),
+                        view.getPromotionsStarted()))
                 .toList();
     }
 
