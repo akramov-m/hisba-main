@@ -31,6 +31,7 @@ considered unfinished.
 | Spring Web MVC | — | REST API |
 | Spring Data JPA | — | Database access (ORM) |
 | PostgreSQL | — | Main database |
+| Flyway (`spring-boot-starter-flyway`) | — | Versioned schema migrations (`src/main/resources/db/migration`) |
 | Lombok | — | Reduce boilerplate (getters/setters, constructors) |
 | Maven | wrapper (`mvnw`) | Build tool |
 | Apache Kafka (Spring for Apache Kafka) | — | Receiving scraped data from hisba-crawler |
@@ -557,7 +558,8 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   1. validate the message (schemaVersion, `site.code`, `product.externalId`, `product.name`,
      `scrapedAt`, price);
   2. `siteService.findIdByCode(site.code)` → not found → `siteService.create(message.site())`;
-  3. `productService.findIdBySiteIdAndExternalId(siteId, externalId)` → not found →
+  3. `productService.findIdBySiteIdAndExternalId(siteId, externalId)` → found → `productService.update(...)` (brand resolved first);
+     not found →
      a. brand: `product.brand` blank → `brandId = null`; otherwise `brandService.findIdByName(brand)` → not found →
         `brandService.create(brand, product.brandImageUrl)`;
      b. `productService.create(siteId, brandId, message.product(), message.scrapedAt())` (linked via `Product.site`
@@ -570,7 +572,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   |---|---|
   | site ✗, product ✗ | site → brand (if new) → product → price history |
   | site ✓, product ✗ | brand (if new) → product → price history |
-  | site ✓, product ✓ | **only** price history |
+  | site ✓, product ✓ | product refreshed + price history |
 
   Each create lives in its own service (rule 3.7); ingestion only orchestrates.
   The whole message is one transaction: if any step fails, nothing from that message is saved,
@@ -578,11 +580,13 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 - **Why find-then-create is safe under concurrency:** if two consumers create the same site/product
   at once, the unique key (`sites.code`, `products(site_id, external_id)`) rejects the second insert;
   the error is logged and re-thrown, the transaction rolls back, and on retry the row is found.
-- **Brand is resolved only when a new product is created.** For an existing product the brand is not looked
-  up or created.
-  *Why:* existing products are not updated yet, so a brand created for them would be an unused row.
-- **Not done yet:** existing products are not updated (name/url/brand/`lastScrapedAt` keep their first values);
-  existing sites and brands are not updated either — `logoUrl` / `imageUrl` are saved only when the row is created.
+- **Existing products are updated on every message** (`ProductService.update(productId, brandId, dto, scrapedAt)`,
+  field rules in `ProductMapper.applyUpdate`): `name` (trimmed), `model`, `category`, `imageUrl`, `url` (+ `normalizedUrl`),
+  brand (resolved/created like for new products) and `attributes` are overwritten when the message has a non-blank value that
+  differs; `lastScrapedAt` moves forward. A blank or missing value never wipes a stored one; nothing is written if nothing
+  changed except `lastScrapedAt`; a message **older than `lastScrapedAt`** (Kafka replay) is skipped. `firstScrapedAt` never changes.
+  *Why:* otherwise renamed products, new URLs/images and "last seen" stayed frozen at the first crawl.
+- **Not done yet:** existing sites and brands are not updated — `logoUrl` / `imageUrl` are saved only when the row is created.
   `product.brandImageUrl` is used only for the brand and is not stored on `products`.
 - **Why the product is matched by `(site, externalId)` and not by `model`:** `externalId` is the
   site's own unique id of the item; `model` (e.g. `Z10 DS`) repeats across colours/variants, may be
@@ -666,6 +670,37 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 - **Tests:** `SiteDashboardServiceImplTest` (cards + chart in one response, percentages, missing days, 404),
   `DashboardPeriodResolverImplTest` (defaults, time zone bounds, validation). SQL verified against PostgreSQL.
 
+### API key authentication (`common/security/`)
+- **What:** `ApiKeyFilter` (registered by `ApiKeyConfig`) requires header `X-API-Key` on every `/api/**` request when the env
+  `INTERNAL_API_KEY` (`hisba.security.api-key`) is set; wrong or missing → `401` `ProblemDetail`.
+- **Unset or blank → the API stays open**, so current local flows keep working. Swagger UI (`/swagger-ui.html`),
+  `/v3/api-docs` and CORS preflight (`OPTIONS`) are never blocked. The key is compared in constant time and never logged.
+- **Callers:** hisba-ai sends the header when it has `INTERNAL_API_KEY`. A browser frontend (hisba-erp) calling hisba-main directly
+  would be rejected once the key is set; give it the key through its own server side or leave the key unset for that deployment.
+- **Why a plain servlet filter (no Spring Security):** one shared secret between services is all that is needed now; Spring
+  Security would add a login model and CORS/CSRF coupling (see the CORS note) for no benefit yet.
+- **Tests:** `ApiKeyFilterTest` (open when unset, 401 on missing/wrong key, accepted with the key, swagger/docs/OPTIONS reachable).
+
+### checkresult
+- **Package:** `main.example.hisba_main.checkresult` · **Table:** `check_results` (migration V2) · **Base path:** `/api/check-results`
+- **Purpose:** stores every discount check hisba-ai performed (audit trail, review queue for `needsReview`, quality evals).
+- **Endpoints:**
+  | Method | Path | What it does |
+  |---|---|---|
+  | `POST` | `/api/check-results` | store one check → `201` `CheckResultResponse`; invalid body → `400` |
+  | `GET` | `/api/check-results/{id}` | one check; unknown → `404` |
+  | `GET` | `/api/check-results` | newest first (`checkedAt`); filters `verdict`, `productId`, `siteCode`; `page` (0-based), `size` (1..100, default 20) |
+- **Request (camelCase, sent by hisba-ai; money/percents are decimal strings, times ISO-8601 UTC):**
+  `{ source, verdict, siteCode, productId, currency, claim, analysis, rules, extraction, needsReview, imageSha256, checkedAt }`.
+  Required: `source` and `verdict` (lower-case codes such as `photo`, `insufficient_data`) and `checkedAt`. `currency` is 3 letters
+  (upper-cased), `imageSha256` is 64 hex chars (lower-cased); unknown JSON fields are ignored.
+- **Storage:** `source`, `verdict`, `site_code`, `product_id`, `currency`, `needs_review`, `image_sha256`, `checked_at` are columns
+  (indexed by time, product, verdict); `claim`, `analysis`, `rules` (with the calculation `facts`), `extraction` are **jsonb**, stored as sent.
+  *Why jsonb:* the evidence shape belongs to hisba-ai and evolves (new rules); a column per fact would need a migration each time.
+  *Why `product_id` has no foreign key:* a check must be kept even if the product row is later removed.
+  The photo itself is never stored, only its hash. No keys or secrets are in the contract.
+- **Tests:** `CheckResultServiceImplTest` (faithful storage, optional parts, validation, paging). Verified end to end against PostgreSQL.
+
 ### Error handling (`common/exception/`)
 - **What:** `NotFoundException` → `404`, `BadRequestException` → `400`, `MethodArgumentTypeMismatchException`
   (bad UUID/date in the URL) → `400`, `MissingServletRequestParameterException` (required query param missing) → `400`,
@@ -694,13 +729,21 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   | `DB_URL` | `jdbc:postgresql://localhost:5432/hisba` | JDBC URL |
   | `DB_USERNAME` / `DB_PASSWORD` | `postgres` / `postgres` | credentials |
   | `DB_POOL_MAX_SIZE` / `DB_POOL_MIN_IDLE` | `10` / `2` | HikariCP pool (`hisba-main-pool`) |
-  | `JPA_DDL_AUTO` | `update` | Hibernate schema handling |
+  | `JPA_DDL_AUTO` | `validate` | Hibernate only checks that entities match the schema; Flyway owns the schema |
+  | `FLYWAY_ENABLED` | `true` | run migrations on start |
   | `JPA_SHOW_SQL` | `false` | log SQL statements |
-| `DB_INIT_MODE` | `always` | run `db/extensions.sql` (`pg_trgm`) on start; `never` if a DBA manages extensions |
 - **Why env variables:** real passwords never live in git; each environment (dev, docker, prod) sets its own.
-- **Why `ddl-auto: update` (for now):** there is no migration tool (Flyway/Liquibase) yet, so Hibernate creates
-  tables, unique keys and CHECK constraints from the entities. Production must use `validate` (or `none`) once
-  migrations are added — `update` never drops or fixes changed columns and is unsafe on real data.
+- **Migrations (Flyway):** `src/main/resources/db/migration/V<n>__<name>.sql`, applied in order on start.
+  - `V1__baseline_schema.sql` reproduces the schema Hibernate generated (tables, constraints, indexes, `pg_trgm`).
+    It was checked by diffing a database created from it against the compose database: identical except the textual
+    form of one CHECK cast. `V2__check_results.sql` adds `check_results`.
+  - **Existing databases** (created by `ddl-auto=update`, with data) have no Flyway history: `baseline-on-migrate=true`
+    with `baseline-version=1` marks them as already at V1 on first start, runs only newer migrations, and touches no data.
+    A **new** database runs V1 from scratch. `pg_trgm` needs the DB user to be allowed to create extensions
+    (or a DBA creates it once; V1 uses `if not exists`). The old `db/extensions.sql` and `DB_INIT_MODE` are gone.
+  - **Rule:** never edit an applied migration; add `V<next>__...sql`. Entity changes without a migration fail startup
+    (`ddl-auto=validate`), which is the point. `JPA_DDL_AUTO=update` is still possible for throwaway local databases.
+  *Why:* `update` never drops/changes columns and cannot be reviewed or rolled back safely on real data.
 - **Why `open-in-view: false`:** lazy relations must be loaded inside the service transaction; keeping the session
   open during JSON rendering hides N+1 queries and holds DB connections for the whole HTTP request.
 - **Why `jdbc.time_zone: UTC`:** `scraped_at`, `created_at`, `updated_at` are `Instant`s; storing them in UTC keeps
@@ -778,3 +821,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 | 2026-11-28 | CORS default origins moved from port 6001 to 8000 (frontend dev server port changed) | Default must match where the frontend actually runs |
 | 2026-11-28 | CORS via `common/config/CorsConfig` (`WebMvcConfigurer`, `/api/**`), origins from `hisba.cors.allowed-origins` / `CORS_ALLOWED_ORIGINS` (default: frontend dev server on port 6001) | Frontend on another origin can call the API; explicit list is safe with credentials; env-configurable per environment |
 | 2026-11-27 | Swagger / OpenAPI via springdoc-openapi 3.2.1 (`/swagger-ui.html`, `/v3/api-docs`); controllers documented with `@Tag`/`@Operation` | Self-documenting REST API matching Spring Boot 4.2; annotations instead of comments |
+| 2026-12-02 | Flyway replaces `ddl-auto=update`; V1 = current schema, existing DBs baselined at 1; `ddl-auto=validate`; `extensions.sql` / `DB_INIT_MODE` removed | Reviewable, repeatable schema changes that cannot silently alter data |
+| 2026-12-02 | Optional `X-API-Key` filter on `/api/**` from `INTERNAL_API_KEY`; open when unset | Service-to-service protection without breaking local flows; swagger and preflight stay reachable |
+| 2026-12-02 | Crawl events update existing products (changed non-blank fields, `lastScrapedAt`); older messages skipped | Products no longer stay frozen at their first crawl; Kafka replays cannot move data backwards |
+| 2026-12-02 | `check_results` table + `POST/GET /api/check-results`; evidence stored as jsonb | hisba-ai keeps an audit trail of checks; its evidence format can evolve without migrations |
