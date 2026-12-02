@@ -40,6 +40,8 @@ spring:
       concurrency: ${KAFKA_LISTENER_CONCURRENCY:1}
 
 hisba:
+  security:
+    api-key: ${INTERNAL_API_KEY:}
   dashboard:
     zone: ${DASHBOARD_ZONE:Asia/Tashkent}
     default-period-days: ${DASHBOARD_DEFAULT_PERIOD_DAYS:30}
