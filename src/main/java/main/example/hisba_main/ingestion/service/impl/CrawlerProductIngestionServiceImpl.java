@@ -45,6 +45,11 @@ public class CrawlerProductIngestionServiceImpl implements CrawlerProductIngesti
                 .orElseGet(() -> siteService.create(message.site()));
 
         UUID productId = productService.findIdBySiteIdAndExternalId(siteId, message.product().getExternalId())
+                .map(existingId -> {
+                    productService.update(existingId, resolveBrandId(message.product()), message.product(),
+                            message.scrapedAt());
+                    return existingId;
+                })
                 .orElseGet(() -> productService.create(siteId, resolveBrandId(message.product()),
                         message.product(), message.scrapedAt()));
 

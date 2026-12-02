@@ -18,6 +18,8 @@ public interface ProductService {
 
     UUID create(UUID siteId, UUID brandId, ProductCreateRequest request, Instant scrapedAt);
 
+    void update(UUID productId, UUID brandId, ProductCreateRequest request, Instant scrapedAt);
+
     Product getReference(UUID productId);
 
     List<BrandResponse> findBrandsBySiteId(UUID siteId);

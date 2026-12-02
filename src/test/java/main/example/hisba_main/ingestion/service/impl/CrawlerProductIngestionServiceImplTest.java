@@ -65,7 +65,7 @@ class CrawlerProductIngestionServiceImplTest {
     }
 
     @Test
-    void existingSiteAndProduct_createsOnlyPriceHistory() {
+    void existingSiteAndProduct_updatesProductAndAddsPriceHistory() {
         CrawlerProductMessage message = fullMessage();
         when(siteService.findIdByCode("openshop")).thenReturn(Optional.of(SITE_ID));
         when(productService.findIdBySiteIdAndExternalId(SITE_ID, "111799")).thenReturn(Optional.of(PRODUCT_ID));
@@ -74,6 +74,7 @@ class CrawlerProductIngestionServiceImplTest {
 
         verify(siteService, never()).create(any());
         verify(productService, never()).create(any(), any(), any(), any());
+        verify(productService).update(PRODUCT_ID, BRAND_ID, message.product(), SCRAPED_AT);
         verify(priceHistoryService).create(PRODUCT_ID, message.price(), SCRAPED_AT);
     }
 
@@ -170,14 +171,27 @@ class CrawlerProductIngestionServiceImplTest {
     }
 
     @Test
-    void existingProduct_doesNotTouchBrand() {
+    void existingProduct_resolvesBrandAndUpdatesTheProduct() {
+        CrawlerProductMessage message = fullMessage();
         when(siteService.findIdByCode("openshop")).thenReturn(Optional.of(SITE_ID));
         when(productService.findIdBySiteIdAndExternalId(SITE_ID, "111799")).thenReturn(Optional.of(PRODUCT_ID));
 
-        service.ingest(fullMessage());
+        service.ingest(message);
 
-        verify(brandService, never()).findIdByName(any());
-        verify(brandService, never()).create(any(), any());
+        verify(brandService).findIdByName("Zalman");
+        verify(productService).update(PRODUCT_ID, BRAND_ID, message.product(), SCRAPED_AT);
+    }
+
+    @Test
+    void newProduct_isNotUpdatedAfterCreate() {
+        CrawlerProductMessage message = fullMessage();
+        when(siteService.findIdByCode("openshop")).thenReturn(Optional.of(SITE_ID));
+        when(productService.findIdBySiteIdAndExternalId(SITE_ID, "111799")).thenReturn(Optional.empty());
+        when(productService.create(SITE_ID, BRAND_ID, message.product(), SCRAPED_AT)).thenReturn(PRODUCT_ID);
+
+        service.ingest(message);
+
+        verify(productService, never()).update(any(), any(), any(), any());
     }
 
     @Test

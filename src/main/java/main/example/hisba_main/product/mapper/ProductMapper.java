@@ -35,6 +35,46 @@ public class ProductMapper {
         return product;
     }
 
+    public boolean applyUpdate(Product product, ProductCreateRequest dto, Brand brand, Instant scrapedAt) {
+        boolean changed = false;
+        changed |= setIfChanged(product.getName(), dto.getName() == null ? null : dto.getName().trim(),
+                product::setName);
+        changed |= setIfChanged(product.getModel(), dto.getModel(), product::setModel);
+        changed |= setIfChanged(product.getCategory(), dto.getCategory(), product::setCategory);
+        changed |= setIfChanged(product.getImageUrl(), dto.getImageUrl(), product::setImageUrl);
+        if (!isBlank(dto.getUrl()) && !dto.getUrl().equals(product.getUrl())) {
+            product.setUrl(dto.getUrl());
+            product.setNormalizedUrl(normalizeUrl(dto.getUrl()));
+            changed = true;
+        }
+        if (brand != null && (product.getBrand() == null || !brand.getId().equals(product.getBrand().getId()))) {
+            product.setBrand(brand);
+            changed = true;
+        }
+        if (dto.getAttributes() != null && !dto.getAttributes().isEmpty()
+                && !dto.getAttributes().equals(product.getAttributes())) {
+            product.setAttributes(new HashMap<>(dto.getAttributes()));
+            changed = true;
+        }
+        if (product.getLastScrapedAt() == null || scrapedAt.isAfter(product.getLastScrapedAt())) {
+            product.setLastScrapedAt(scrapedAt);
+            changed = true;
+        }
+        return changed;
+    }
+
+    private boolean setIfChanged(String current, String incoming, java.util.function.Consumer<String> setter) {
+        if (isBlank(incoming) || incoming.equals(current)) {
+            return false;
+        }
+        setter.accept(incoming);
+        return true;
+    }
+
+    private boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
     public String normalizeUrl(String url) {
         if (url == null || url.isBlank()) {
             return null;

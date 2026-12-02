@@ -64,6 +64,33 @@ public class ProductServiceImpl implements ProductService {
     }
 
     @Override
+    @Transactional
+    public void update(UUID productId, UUID brandId, ProductCreateRequest request, Instant scrapedAt) {
+        Objects.requireNonNull(productId, "productId");
+        Objects.requireNonNull(scrapedAt, "scrapedAt");
+
+        try {
+            Product product = productRepository.findById(productId)
+                    .orElseThrow(() -> new NotFoundException("Product not found: " + productId));
+            if (product.getLastScrapedAt() != null && scrapedAt.isBefore(product.getLastScrapedAt())) {
+                log.info("Product update skipped, message older than last scrape: id={}, scrapedAt={}, lastScrapedAt={}",
+                        productId, scrapedAt, product.getLastScrapedAt());
+                return;
+            }
+            boolean changed = productMapper.applyUpdate(product, request,
+                    brandId != null ? brandService.getReference(brandId) : null, scrapedAt);
+            if (changed) {
+                productRepository.saveAndFlush(product);
+                log.info("Product updated: id={}, externalId={}, lastScrapedAt={}",
+                        productId, product.getExternalId(), product.getLastScrapedAt());
+            }
+        } catch (RuntimeException e) {
+            log.error("Failed to update product: id={}, externalId={}", productId, request.getExternalId(), e);
+            throw e;
+        }
+    }
+
+    @Override
     public Product getReference(UUID productId) {
         return productRepository.getReferenceById(productId);
     }
