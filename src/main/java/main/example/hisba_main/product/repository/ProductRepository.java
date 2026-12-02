@@ -10,6 +10,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -55,6 +56,15 @@ public interface ProductRepository extends JpaRepository<Product, UUID> {
             left join p.brand b
             where p.id = :id""")
     Optional<ProductResponse> findResponseById(@Param("id") UUID id);
+
+    @Query("""
+            select new main.example.hisba_main.product.dto.ProductResponse(
+                p.id, s.code, s.name, p.name, b.name, p.model, p.category, p.url, p.imageUrl)
+            from Product p
+            join p.site s
+            left join p.brand b
+            where p.id in :ids""")
+    List<ProductResponse> findResponsesByIds(@Param("ids") Collection<UUID> ids);
 
     @Query("""
             select new main.example.hisba_main.product.dto.ProductResponse(

@@ -7,6 +7,7 @@ import main.example.hisba_main.brand.dto.BrandResponse;
 import main.example.hisba_main.product.service.ProductService;
 import main.example.hisba_main.site.dto.SiteDashboardResponse;
 import main.example.hisba_main.site.dto.SiteResponse;
+import main.example.hisba_main.site.dto.SitesOverviewResponse;
 import main.example.hisba_main.site.service.SiteDashboardService;
 import main.example.hisba_main.site.service.SiteService;
 import org.springframework.format.annotation.DateTimeFormat;
@@ -34,6 +35,12 @@ public class SiteController {
     @GetMapping
     public List<SiteResponse> findAll() {
         return siteService.findAll();
+    }
+
+    @Operation(summary = "Overview of all marketplaces: products, sites, brands, price changes in the last 24 hours")
+    @GetMapping("/overview")
+    public SitesOverviewResponse getOverview() {
+        return siteDashboardService.getOverview();
     }
 
     @Operation(summary = "List brands (id, name, image) that have products on one marketplace")

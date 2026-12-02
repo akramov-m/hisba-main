@@ -62,4 +62,9 @@ public class SiteServiceImpl implements SiteService {
     public boolean existsById(UUID siteId) {
         return siteRepository.existsById(siteId);
     }
+
+    @Override
+    public long countAll() {
+        return siteRepository.count();
+    }
 }

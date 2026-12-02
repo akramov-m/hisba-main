@@ -33,8 +33,11 @@ considered unfinished.
 | PostgreSQL | — | Main database |
 | Lombok | — | Reduce boilerplate (getters/setters, constructors) |
 | Maven | wrapper (`mvnw`) | Build tool |
-| Apache Kafka (Spring for Apache Kafka) | — | Receiving scraped data from hisba-crawler |
+| Apache Kafka (Spring for Apache Kafka) | — | Receiving scraped data from hisba-crawler; publishing fake discount warnings to hisba-ai (`warning-promotion`) |
 | springdoc-openapi (`springdoc-openapi-starter-webmvc-ui`) | 3.2.1 | OpenAPI 3 spec + Swagger UI for the REST API |
+| Spring Security + OAuth2 Resource Server | — | JWT authentication (HS256, Nimbus) |
+| Spring Boot Validation | — | Bean Validation of request DTOs (`@Valid`) |
+| Spring Boot Mail | — | Sending registration codes by SMTP (Gmail) |
 
 ---
 
@@ -253,13 +256,14 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 - **Service:** `SiteService.findIdByCode(code)` (trimmed), `SiteService.create(SiteCreateRequest)` → new UUID
   (name falls back to `code` when the message has no name, because `name` is not null),
   `SiteService.getReference(id)` for setting the FK from `ProductService`,
-  `SiteService.findAll()` → `List<SiteResponse>` (read-only).
+  `SiteService.findAll()` → `List<SiteResponse>` (read-only), `SiteService.countAll()` (overview card).
 - **Response DTO:** `SiteResponse` — Java `record { id, name, logoUrl }`. Only what the frontend sidebar needs now;
   fields are added when a screen needs them.
 - **Endpoints:**
   | Method | Path | Response | Purpose |
   |---|---|---|---|
   | `GET` | `/api/sites` | `200` `SiteResponse[]` | all sites in the DB, sorted by name (case-insensitive) — the "Marketplace'lar" sidebar section |
+  | `GET` | `/api/sites/overview` | `200` `SitesOverviewResponse` | top cards of the main dashboard (all marketplaces), see "sites overview" |
   | `GET` | `/api/sites/{siteId}/brands` | `200` `BrandResponse[]` | brands that have at least one product on this site, sorted by `normalized_name`; unknown site → `[]` |
   Example: `[{"id":"0193…","name":"Idea","logoUrl":"https://idea.uz/images/logo.svg"}]`. Empty DB → `[]`; no logo → `"logoUrl": null`.
 - **How:** `SiteController.findAll` → `SiteService.findAll` → `SiteRepository.findAllResponses()` — a JPQL
@@ -298,7 +302,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   passes exactly what it has (rule 3.10) instead of building a `BrandCreateRequest`.
 - **Service:** `BrandService.findIdByName(name)` (looks up by `normalized_name`), `BrandService.create(name, imageUrl)`
   → new UUID (`saveAndFlush` + try/catch + log, rule 3.8), `BrandService.getReference(id)` for setting the FK
-  from `ProductService`.
+  from `ProductService`, `BrandService.countAll()` (overview card "Brendlar").
 - **Response DTO:** `BrandResponse` — Java `record { id, name, imageUrl }`.
 - **Which sites sell a brand:** derived from `products` (`site_id` + `brand_id`), no separate table — see
   `GET /api/sites/{siteId}/brands` in `site`.
@@ -345,7 +349,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   `ProductService.create(siteId, brandId, ProductCreateRequest, scrapedAt)` → new UUID (site set via
   `SiteService.getReference`, brand via `BrandService.getReference` when `brandId != null` — never their repositories), `ProductService.getReference(id)` for
   `ProductPriceHistoryService`, `ProductService.findBrandsBySiteId(siteId)` → `List<BrandResponse>` (read-only, used by
-  `GET /api/sites/{siteId}/brands`).
+  `GET /api/sites/{siteId}/brands`), `ProductService.countAll()` (all products of all sites, overview card), `ProductService.findResponsesByIds(ids)` (one query, used by the promotions list).
 - **Statistics (read-only, used by the site dashboard):**
   - `ProductService.countProducts(siteId, from, to)` → `ProductCountStats { total, added }` — products with
     `first_scraped_at < to`; `added` = those with `first_scraped_at >= from`.
@@ -442,7 +446,9 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   | currency | `currency` | varchar(3), not null | |
   | availability | `availability` | varchar(32), not null | `Availability` |
   | scrapedAt | `scraped_at` | timestamp, not null | when the crawler observed the price |
-- **Constraints:** **unique** `(product_id, scraped_at)`.
+- **Constraints:** **unique** `(product_id, scraped_at)`; index `idx_price_history_scraped_at (scraped_at)`
+  (period scans over all sites, e.g. "price changes in the last 24 hours"); index `idx_price_history_created_at (created_at)`
+  (time of the last arrival, used by the fake discount cron).
   *Why:* Kafka delivers at-least-once — the same message can arrive twice. One product has one price
   per observation moment, so a replay must not create a duplicate row. The same key also serves
   the main query "price history of one product ordered by time".
@@ -506,6 +512,14 @@ The response travels back the same way: Entity → (in Service) Response DTO →
     whose `amount` differs from the previous row of the same product (`LAG`); the previous row may be before
     `from` (the last row before `from` is added per product), so the first observation in the period is compared
     too. A product's first-ever row is not a change. Equal amounts are not counted.
+  - `countAllPriceChanges(from, to)` — the same rule over **all sites** (overview card). Only products that have a
+    row in `[from, to)` are looked at (their last row before `from` is added), so the query reads the period rows via
+    index `idx_price_history_scraped_at (scraped_at)` instead of every product.
+    *Why a separate query (not `siteId = null`):* an optional filter (`:siteId is null or …`) gives PostgreSQL one
+    generic plan for both cases; two plain queries each use the right index.
+  - `getPromotionsBySite(at)` → `List<SitePromotionStats { siteId, pricedProducts, onSaleProducts, averageDiscountPercent }>`
+    — the snapshot rule above for all sites at once, `GROUP BY products.site_id` (projection `SitePromotionView`); used by
+    the overview promotion ranking.
   - `getDailyPromotions(siteId, from, to, zone)` → `List<DailyPromotionStats { date, observedProducts,
     onSaleProducts, averageDiscountPercent }>` — per local day (`scraped_at AT TIME ZONE zone`), the **last
     observation of each product that day**; days without observations are not returned (filled by the caller).
@@ -533,6 +547,202 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   *Why `oldAmount` is returned:* it is the site's own "crossed-out price" claim, checked against the real history.
   *Why `from`/`to` are required:* the caller always knows its window (usually 120 days); no hidden default.
   *Why money values are returned unchanged:* `BigDecimal` straight from `numeric(19,2)` (money rule 3 — never rounded).
+
+### promotions (part of the `productpricehistory` feature)
+- **Base path:** `/api/promotions` · **Code:** `productpricehistory/controller/PromotionController`,
+  `service/PromotionService` + `impl/PromotionServiceImpl`, DTOs `Promotion*`, `PriceObservation` in `dto/`,
+  projections `PromotionView`, `PriceRowOwnerView`.
+- **Purpose:** the "Aksiyalar" page (rows of products on sale now) and a details endpoint the "Batafsil" button / hisba-ai
+  uses to analyse one promotion.
+- **What a promotion is (no table):** a run of **consecutive** price observations of one product that are on sale (same
+  rule as everywhere: `discount_percent > 0`, otherwise `old_amount > amount`). It starts at the first on-sale row after a
+  not-on-sale row (or the first row ever) and ends at the next not-on-sale row. **Active** = the product's latest
+  observation (`scraped_at <= now`) is on sale.
+- **Promotion id** = `products_price_history.id` of the row that **started** the run. *Why:* it is stable while the
+  promotion lasts (new observations do not change it), unique per promotion (a product's next promotion gets another
+  id), and needs no new table. The details endpoint also accepts the id of any row inside the run and returns the run
+  (its `id` is always the start row).
+- **Endpoints:**
+  | Method | Path | Query | Response |
+  |---|---|---|---|
+  | `GET` | `/api/promotions` | `siteId`, `brandId`, `q` (substring of the product name, case-insensitive), `minDiscount` (0–100), `sort` = `DISCOUNT` (default, desc) / `NEWEST` (start desc) / `PRICE_ASC` / `PRICE_DESC`, `page` (0-based, default 0), `size` (1–100, default 20) | `200` `PromotionPageResponse { items, page, size, totalElements, totalPages }`; invalid paging/discount/sort → `400` |
+  | `GET` | `/api/promotions/{promotionId}` | — | `200` `PromotionDetailsResponse`; unknown id or a row that is not on sale → `404` |
+- **List item** `PromotionResponse { id, product: ProductResponse, site: SiteResponse, price: PromotionPrice, startedAt }`,
+  `PromotionPrice { scrapedAt, amount, oldAmount, discountPercent, currency, availability }` — the latest observation;
+  `discountPercent` is the **effective** discount (site percent, or computed from `oldAmount`, 2 decimals).
+- **Details** `PromotionDetailsResponse` (everything the AI needs in one call):
+  `id, status (ACTIVE/ENDED), product, site, startedAt, endedAt (null if active), firstPrice, lastPrice,
+  duringPromotion { observations, minAmount, maxAmount, minDiscountPercent, maxDiscountPercent },
+  lastPriceBeforePromotion (raw row, null if the promotion started with the first observation),
+  before30Days / before120Days { from, to, observations, inStockObservations, minAmount, maxAmount, averageAmount },
+  history` (every raw observation from `startedAt − 120 days` to the latest, oldest first, `ProductPriceHistoryItem`).
+  Window min/max/average ignore `OUT_OF_STOCK` rows (same rule hisba-ai applies); the average is rounded to 2 decimals
+  (`HALF_UP`) — it is a statistic, not a stored price.
+  *Why these facts:* the main check is whether the claimed `oldAmount` / discount matches the real price before the
+  promotion (e.g. `oldAmount` 8 000 000 while the product cost ~3 900 000 for 30 days). The service returns facts only;
+  the judgement is hisba-ai's.
+- **How (list):** one native query in `ProductPriceHistoryRepository` built from two constant parts
+  (`LATEST_ON_SALE`, `PROMOTIONS`): latest row per product (`LATERAL … LIMIT 1`) filtered to on sale + filters; then
+  per product the start row = first row after the last not-on-sale row (backward index scan on
+  `(product_id, scraped_at)`); `ORDER BY` a `CASE` per sort, tie-break `discount desc, product_id` (stable paging);
+  `LIMIT/OFFSET`. `countActivePromotions` uses only `LATEST_ON_SALE`. Product data via
+  `ProductService.findResponsesByIds` (one query per page), site data via `SiteService.findAll` (rule 3.3). Measured
+  ~65 ms for 795 promotions / 488 460 price rows.
+- **How (details):** `findOwnerById` (product + site of the row) → `findObservations(productId)` (all rows of the product,
+  ascending) → the run, windows and history are computed in Java (`PromotionServiceImpl`, unit-tested).
+  *Why Java:* one product has tens–hundreds of rows; the rules are plain code and testable without a DB.
+- *Why inside `productpricehistory`:* a promotion is a view of price history and has no table (no extra feature packages).
+  *Why a separate `PromotionService`:* it also needs `SiteService`, and the promotion rules change independently of
+  price writes/statistics.
+- *Limitation:* a product the crawler stopped seeing keeps its last state (an old on-sale row stays "active"); the item's
+  `price.scrapedAt` shows when it was last seen.
+- **Tests:** `PromotionServiceImplTest` (run detection from any row, ACTIVE/ENDED, windows, 404, paging and validation).
+  Endpoints verified against PostgreSQL (filters, sorts, 400/404).
+
+### fakediscount
+- **Package:** `main.example.hisba_main.fakediscount` · **Table:** `fake_discounts` · **Base path:** `/api/fake-discounts`
+- **Purpose:** detect **fake discounts** — a site artificially shows a discount (price raised first and then "discounted"
+  back, or a crossed-out price that was never charged) — and store the product, the site and the evidence.
+- **Unit of detection:** the **start** of a promotion (see "promotions": a run of consecutive on-sale observations; the
+  start row id is the promotion id). Only data **before** the start is used, so the result of a start never changes and
+  each promotion is evaluated once.
+- **Evidence window:** the in-stock observations (`availability != OUT_OF_STOCK`, same currency) in
+  `[start − FAKE_DISCOUNT_WINDOW_DAYS, start)` (30 days). Fewer than `FAKE_DISCOUNT_MIN_OBSERVATIONS` (7) → not enough
+  evidence, nothing is flagged.
+  *Why 30 days and the lowest price:* the common legal reference (e.g. EU Omnibus directive) is "the lowest price in the
+  30 days before the discount"; a discount is only real relative to that price.
+- **Rules (`FakeDiscountType`, `FakeDiscountDetector`):**
+  | Type | Flagged when | Example |
+  |---|---|---|
+  | `PRICE_RAISED_BEFORE_DISCOUNT` | inside the window the price rose from a low `L` to a peak by ≥ `FAKE_DISCOUNT_MIN_RAISE_PERCENT` (5 %) (largest rise = peak minus the lowest price **before** it), **and** the promotion price ≥ `L × (1 − FAKE_DISCOUNT_RETURN_TOLERANCE_PERCENT/100)` (1 %) | 1 000 000 → raised to 1 500 000 → "−33 %" back to 1 000 000 |
+  | `INFLATED_OLD_PRICE` | the claimed old price > highest price of the window × (1 + `FAKE_DISCOUNT_OLD_PRICE_TOLERANCE_PERCENT`/100) (5 %) | crossed-out 8 000 000 while it cost ≤ 3 900 000 for 30 days |
+  Claimed old price = `old_amount` when it is above `amount`; otherwise implied from `discount_percent`
+  (`amount × 100 / (100 − d)`, 2 decimals).
+  *Why tolerances:* small rounding / price noise must not produce findings; all thresholds are env-configurable.
+- **One row = one case (no duplicates):** the owner requires that one violation is never stored two or three times.
+  - Both rules of one promotion → **one** row with two flags (`price_raised_before_discount`, `inflated_old_price`); the
+    API shows them as `types: [...]`.
+  - While a product has an **open** case (`status = NEW`), a new detection for a later promotion does **not** add a row:
+    the open case gets the latest evidence, `detections_count + 1` and `last_detected_at`; `first_promotion_started_at`
+    keeps the first one. *Why:* until an employee handles it, it is the same ongoing violation of the same seller.
+  - After the case is `REVIEWED`, a **later** promotion of that product opens a new case.
+  - A promotion whose start is not later than the newest promotion already recorded for the product
+    (`max(promotion_started_at)`) is skipped, so rescans (startup backfill, daily cron) never re-create reviewed cases.
+  - Guarded in the DB too: unique `promotion_id`, and a **partial unique index** `uk_fake_discounts_open_product
+    (product_id) where status = 'NEW'` (at most one open case per product) created by `db/fake-discounts.sql`. Hibernate
+    annotations cannot express a partial index, so the script is run by Spring SQL init **after** Hibernate DDL
+    (`spring.jpa.defer-datasource-initialization: true`). Two concurrent detections of one product: the second insert
+    fails, the Kafka message is retried and then updates the open case.
+  - 2026-12-02: the first version of the table (one row per rule) was dropped and rebuilt by the backfill (the data is
+    derived from price history, nothing was lost).
+- **Entity and fields (`fake_discounts`):**
+  | Column | Type | Notes |
+  |---|---|---|
+  | `product_id` / `site_id` | FK → `products` / `sites`, not null | site stored too (owner asked; site-level lists without joining `products`) |
+  | `status` | varchar(16) | `FakeDiscountStatus`: `NEW` (default) → `REVIEWED` ("ko'rildi") |
+  | `price_raised_before_discount`, `inflated_old_price` | boolean | which rules matched the latest promotion |
+  | `promotion_id` | FK → `products_price_history`, not null, unique | start row of the latest detected promotion |
+  | `promotion_started_at`, `promotion_amount`, `currency` | | price at that start |
+  | `claimed_old_amount`, `claimed_discount_percent` | numeric(19,2) / (5,2) | what the site showed (old price may be implied) |
+  | `real_discount_percent` | numeric(9,2) | `(lowest − promotion) / lowest × 100`; negative = promotion price **above** the 30-day lowest |
+  | `lowest_price_before`, `highest_price_before`, `observations_before` | | evidence window |
+  | `price_before_raise`, `raised_price`, `raise_percent`, `raised_at` | nullable | only when the raise rule matched |
+  | `detections_count`, `first_promotion_started_at` | | how many promotions this case covers, and the first one |
+  | `detected_at`, `last_detected_at` | timestamptz | case opened / last updated by a detection (`Clock`) |
+  | `reviewed_at`, `reviewed_by` (FK → `users`), `review_note` (≤ 2000) | nullable | filled when an employee marks it reviewed |
+  Indexes: `(status, last_detected_at)` (the list), `(site_id)`, `(product_id)`. Money values are copied from price
+  history unchanged; percents are statistics (2 decimals, `HALF_UP`).
+- **When it runs:**
+  1. **Real time (ingestion):** after `ProductPriceHistoryService.create` saved a **new** row,
+     `FakeDiscountService.checkLatestPromotion(siteId, productId)` loads the product's observations and evaluates the
+     latest row if it starts a promotion (same transaction as the message).
+  2. **Backfill (`FakeDiscountBackfillRunner`, `ApplicationRunner`):** on start, when `FAKE_DISCOUNT_BACKFILL_ON_STARTUP`
+     (default `true`), `scanAll()` streams **all** price history once (`ProductPriceHistoryService.forEachProductObservations`,
+     JPQL constructor projection ordered by product, fetch size 2000), evaluates every promotion start, and saves new
+     findings in one short transaction per product. Existing findings are skipped. A failure is logged and does not stop
+     the application. Measured: 488 460 rows → 3 013 detected promotions → 2 728 cases (one per product) ≈ 8 s from empty, ≈ 4 s when everything is already saved.
+     *Why a constructor projection, not an interface projection:* Spring Data interface proxies took ~25 s for 488 k rows;
+     records are built directly by Hibernate. *Why one transaction per product:* one big transaction made every
+     `saveAndFlush` dirty-check all previously saved findings (70 s).
+  3. **Daily cron after the crawl (`fakediscount/scheduler/FakeDiscountScanJob`, `@Scheduled`):** hisba-crawler crawls
+     every day by its own cron (`HISBA_SCHEDULER__CRON`, default `0 3 * * *`, `Asia/Tashkent`, APScheduler) and sends the
+     results to Kafka gradually (transactional outbox, retried every 60 s with backoff up to 1 h), so its end time is not
+     fixed. The job therefore **polls** instead of firing once: `FAKE_DISCOUNT_SCAN_CRON` (default `0 */15 4-11 * * *` =
+     every 15 min from 04:00 to 11:45, zone `FAKE_DISCOUNT_SCAN_ZONE`) and runs `scanAll()` **once per local day**, only
+     when both are true:
+     - price data was received after today's crawl start (`FAKE_DISCOUNT_CRAWLER_START`, default `03:00` — must match the
+       crawler's cron), i.e. today's crawl has arrived;
+     - nothing was received during the last `FAKE_DISCOUNT_SCAN_QUIET_PERIOD` (30 min), i.e. the crawler has finished.
+     "Received" = `max(products_price_history.created_at)` (`ProductPriceHistoryService.findLastReceivedAt`, index
+     `idx_price_history_created_at`) — arrival time in our DB, not `scraped_at`, because outbox retries can deliver late.
+     The scanned day is kept in memory: after a restart the day may be scanned again (harmless, `scanAll` is idempotent).
+     If today's crawl never arrives (crawler down), no scan runs that day (there is nothing new). A failed scan is retried
+     on the next tick.
+     *Why polling instead of an event from the crawler:* the crawler publishes no "crawl finished" message; polling needs
+     no change in hisba-crawler. *Why a daily scan at all when ingestion already checks every row:* it is a safety net for
+     rows whose check was missed and runs the whole history with the current thresholds.
+     `@EnableScheduling` is in `common/config/SchedulingConfig` (application-wide).
+- **Endpoints (employees and the super admin: `hasAnyRole("EMPLOYEE", "ADMIN")` in `SecurityConfig`; no token → `401`, citizen → `403`):**
+  | Method | Path | Request | Response |
+  |---|---|---|---|
+  | `GET` | `/api/fake-discounts` | `status` (`NEW`/`REVIEWED`), `siteId`, `type` (`PRICE_RAISED_BEFORE_DISCOUNT`/`INFLATED_OLD_PRICE`), `page` (0), `size` (1–100, default 20) | `200` `FakeDiscountPageResponse { items, page, size, totalElements, totalPages }`, newest `last_detected_at` first |
+  | `GET` | `/api/fake-discounts/{id}` | — | `200` `FakeDiscountResponse`; unknown → `404` |
+  | `POST` | `/api/fake-discounts/{id}/review` | optional `{ "note": "…" }` (≤ 2000 chars) | `200` `FakeDiscountResponse` with `status: REVIEWED`; already reviewed → `409`; unknown → `404`; note too long → `400` |
+  `FakeDiscountResponse { id, status, types, product: ProductResponse, site: SiteResponse, evidence { promotionId,
+  promotionStartedAt, promotionAmount, claimedOldAmount, claimedDiscountPercent, realDiscountPercent, lowestPriceBefore,
+  highestPriceBefore, priceBeforeRaise, raisedPrice, raisePercent, raisedAt, observationsBefore, currency },
+  detectionsCount, firstPromotionStartedAt, detectedAt, lastDetectedAt, review { reviewedAt, reviewedBy: UserResponse,
+  note } | null }`. `evidence.promotionId` can be passed to `GET /api/promotions/{id}` for the full price history.
+- **Review — how:** the employee contacts the seller **outside the system**, then calls `/review`; the reviewer is the
+  token's `sub` (never sent in the body), the time comes from the `Clock`. *Why `409` on a second review:* the first
+  reviewer and time must not be overwritten silently. *Why `POST …/review` (not `PATCH status`):* it is an action with its
+  own data (who, when, note), and the status can only move `NEW → REVIEWED`.
+- **Warning to hisba-ai ("Xabar yuborish") — `POST /api/fake-discounts/{id}/warning`** (same roles: `EMPLOYEE`, `ADMIN`):
+  the button sends only the case id; the backend publishes **everything about the promotion** to Kafka and hisba-ai
+  consumes it. Response `202` `WarningSentResponse { messageId, fakeDiscountId, topic, sentAt }`; unknown case → `404`;
+  Kafka not reachable / no ack in time → `503` (`ServiceUnavailableException`, nothing was sent).
+  - **Topic:** `warning-promotion` (`KAFKA_TOPIC_WARNING_PROMOTION`), created on start by a `NewTopic` bean
+    (`fakediscount/config/WarningPromotionKafkaConfig`; Spring's `KafkaAdmin` creates it if missing; partitions
+    `KAFKA_TOPIC_WARNING_PROMOTION_PARTITIONS` = 1, replicas `KAFKA_TOPIC_WARNING_PROMOTION_REPLICAS` = 1 — raise replicas
+    on a multi-broker cluster). **Key** = fake discount id (all warnings of one case go to the same partition, in order).
+    **Value** = JSON string (Spring's `JsonMapper`, the same approach as the crawler consumer: no type headers, any client
+    can read it).
+  - **Message `WarningPromotionMessage` (schemaVersion 1):** `{ schemaVersion, messageId, sentAt, sentBy: UserResponse,
+    fakeDiscount: FakeDiscountResponse (status, types, product, site, evidence, detections, review), promotion:
+    PromotionDetailsResponse (status, first/last price, duringPromotion, lastPriceBeforePromotion, before30Days,
+    before120Days, history of the last 120 days) }` — the same objects the ERP shows, so hisba-ai needs no further call.
+    `messageId` is random per click; consumers deduplicate by it (Kafka delivery is at-least-once).
+  - **Producer (`fakediscount/producer/WarningPromotionProducer`):** `KafkaTemplate<String, String>`; the send **waits
+    for the broker ack** (`KAFKA_WARNING_PROMOTION_SEND_TIMEOUT`, 15 s) so the API answers `202` only when the message is
+    stored. Producer settings (`spring.kafka.producer`): `acks=all`, idempotence on, `delivery.timeout.ms` 10 s,
+    `max.block.ms` 5 s (a down broker fails fast instead of hanging the HTTP request).
+    *Why synchronous:* the employee must know whether the warning really left; an async send could fail silently.
+    *Why `producer/` in `fakediscount` (not a new feature):* the message is built from this feature's case; `producer/` is
+    the outgoing counterpart of `ingestion/consumer/`.
+  - Nothing is written to the database; sending does not change the case status (the employee still marks it
+    `REVIEWED`). Sending again publishes a new message.
+  - Verified live: `401` without a token, `202`, `404`; the message was read back from the `warning-promotion` topic
+    (key = case id, 10 KB JSON with 46 history rows).
+- **Service:** `FakeDiscountService.checkLatestPromotion`, `scanAll`, `sendWarning(id, senderId)`, `record(siteId, productId, FakeDiscountCreateRequest)`
+  (creates a case or updates the open one; rule 3.8), `findAll(FakeDiscountFilter)`, `getById`, `markReviewed(id, reviewerId,
+  note)` (rule 3.8). Product / site / price row / reviewer via their services (`getReference`, `findResponsesByIds`,
+  `findAll`, `UserService.getById`). `FakeDiscountDetector` (pure rules, no DB, at most one finding per promotion) lives in
+  `service/impl`. `FakeDiscountMapper`: `toEntity`, `applyDetection` (evidence of a detection), `toResponse`.
+- **Shared rule:** `PriceObservation.effectiveDiscountPercent()` / `onSale()` / `inStock()` — the same "on sale" rule as the
+  SQL queries, used by promotions and by this detector.
+- **Settings:** `FAKE_DISCOUNT_WINDOW_DAYS` (30), `FAKE_DISCOUNT_MIN_OBSERVATIONS` (7), `FAKE_DISCOUNT_MIN_RAISE_PERCENT` (5),
+  `FAKE_DISCOUNT_RETURN_TOLERANCE_PERCENT` (1), `FAKE_DISCOUNT_OLD_PRICE_TOLERANCE_PERCENT` (5),
+  `FAKE_DISCOUNT_BACKFILL_ON_STARTUP` (`true`), `FAKE_DISCOUNT_SCAN_ENABLED` (`true`), `FAKE_DISCOUNT_SCAN_CRON`
+  (`0 */15 4-11 * * *`), `FAKE_DISCOUNT_SCAN_ZONE` (`Asia/Tashkent`), `FAKE_DISCOUNT_CRAWLER_START` (`03:00`),
+  `FAKE_DISCOUNT_SCAN_QUIET_PERIOD` (`30m`). `HisbaMainApplicationTests` turns the backfill and the scan off.
+- *Not done yet:* changing thresholds does not re-evaluate already saved findings (delete rows and restart to
+  rescan); a promotion that starts with the very first observation of a product is never flagged (no evidence).
+- **Tests:** `FakeDiscountDetectorTest` (both rules, implied old price, honest discount, too few / out-of-stock evidence,
+  only promotion starts, both rules → one finding), `FakeDiscountServiceImplTest` (new case, repeat updates the open case,
+  already recorded promotion skipped, review once → `409`, paging, warning message content), `FakeDiscountScanJobTest` (once per day, waits while the crawler sends, waits for today's crawl),
+  `CrawlerProductIngestionServiceImplTest` (check after a new row, not after a duplicate). The cron was run live with a
+  1-minute schedule: it scanned once and skipped the following ticks. API verified against PostgreSQL: `401` / `403` / list /
+  filters / details / review / second review `409`; a restart after a review created no new case.
 
 ### ingestion
 - **Package:** `main.example.hisba_main.ingestion`
@@ -563,7 +773,8 @@ The response travels back the same way: Entity → (in Service) Response DTO →
      b. `productService.create(siteId, brandId, message.product(), message.scrapedAt())` (linked via `Product.site`
         and `Product.brand`);
   4. no `price` in the message → stop (site/product are kept, no history row);
-  5. `productPriceHistoryService.create(productId, message.price(), message.scrapedAt())`.
+  5. `productPriceHistoryService.create(productId, message.price(), message.scrapedAt())`;
+  6. a new row was saved (`true`) → `fakeDiscountService.checkLatestPromotion(siteId, productId)` (see `fakediscount`).
   Ingestion only validates and orchestrates — it creates **no** entities and **no** request DTOs.
 
   | Situation | What is created |
@@ -605,7 +816,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 - **Why values are deserialized as String and parsed in the consumer:** parsing errors stay
   inside the listener, where the error handler can classify them, instead of failing inside
   the Kafka deserializer; no type headers are needed from the crawler.
-- **Relations to other features:** calls `SiteService`, `ProductService`,
+- **Relations to other features:** calls `SiteService`, `ProductService`, `FakeDiscountService`,
   `ProductPriceHistoryService`, `BrandService` — never their repositories.
 - **Tests:** `CrawlerProductIngestionServiceImplTest` (flow), `CrawlerPriceValidationTest` (money), `SiteMapperTest`, `BrandMapperTest`, `ProductMapperTest`, `ProductPriceHistoryMapperTest`.
 
@@ -666,8 +877,203 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 - **Tests:** `SiteDashboardServiceImplTest` (cards + chart in one response, percentages, missing days, 404),
   `DashboardPeriodResolverImplTest` (defaults, time zone bounds, validation). SQL verified against PostgreSQL.
 
+### sites overview (part of the `site` feature)
+- **Path:** `GET /api/sites/overview` (no parameters) → `200` `SitesOverviewResponse`
+- **Purpose:** the four cards at the top of the main dashboard, over **all** marketplaces:
+  | Card (UI) | JSON | Source | Rule |
+  |---|---|---|---|
+  | Kuzatilayotgan mahsulotlar / Barcha marketplace'lar bo'yicha | `products` | `ProductService.countAll()` | all rows of `products` |
+  | Marketplace'lar / Ulangan saytlar | `sites` | `SiteService.countAll()` | all rows of `sites` |
+  | Brendlar / Aniqlangan brendlar | `brands` | `BrandService.countAll()` | all rows of `brands` (a brand is created only together with a product) |
+  | Narx o'zgarishlari / So'nggi 24 soat | `priceChanges { total, up, down, from, to }` | `ProductPriceHistoryService.countAllPriceChanges` | same rule as the site dashboard card, window `[now − 24h, now)` |
+  Example: `{"products":11010,"sites":5,"brands":380,"priceChanges":{"total":3773,"up":2918,"down":855,
+  "from":"2026-12-01T09:00:00Z","to":"2026-12-02T09:00:00Z"},
+  "promotionRanking":[{"rank":1,"siteId":"…","name":"Alif Shop","logoUrl":"https://alifshop.uz/alifshop-logo.png",
+  "onSaleProducts":631,"pricedProducts":1800,"sharePercent":35.1,"averageDiscountPercent":14.0}, …]}`.
+- **How:** `SiteController.getOverview` → `SiteDashboardService.getOverview` (`SiteDashboardServiceImpl`, one read-only
+  transaction) → each number from its owning service (rules 3.1, 3.3). "Now" comes from the `Clock` bean.
+- **Why `/api/sites/overview` in the `site` feature:** the cards describe the marketplaces as a whole; no new package
+  for a view without its own tables. `SiteDashboardServiceImpl` already depends on the product and price services,
+  so no circular bean dependency appears.
+- **Why a rolling 24 hours (not "today"):** the card says "So'nggi 24 soat"; a calendar day would show almost nothing
+  right after midnight. `from`/`to` are returned (UTC instants) so the frontend knows the exact window.
+- **Promotion ranking (`promotionRanking` in the same response):** "Top aksiya qilayotgan saytlar" — every site, ranked:
+  `PromotionRank { rank, siteId, name, logoUrl, onSaleProducts, pricedProducts, sharePercent, averageDiscountPercent }`.
+  - Data: `ProductPriceHistoryService.getPromotionsBySite(now)` — per site, the **latest** price row of each product
+    (same `LATERAL … LIMIT 1` and the same "on sale" discount rule as the site dashboard snapshot), grouped by
+    `products.site_id`; site name/logo from `SiteService.findAll()`, joined by id in `SiteDashboardServiceImpl`.
+  - Order: `onSaleProducts` desc → `averageDiscountPercent` desc (`null` last) → name (case-insensitive); `rank` = 1..N.
+  - `sharePercent` = `onSaleProducts / pricedProducts` (1 decimal, `HALF_UP`); `averageDiscountPercent` = over on-sale
+    products only (1 decimal), `null` when nothing is on sale. Sites without any price data are included with zeros.
+  *Why rank by on-sale count, not share:* the card answers "who runs the most promotions"; the share and average
+  discount are returned so the frontend can show them (or re-sort) without another request.
+  *Why the SQL groups by `site_id` and does not join `sites`:* `sites` belongs to the `site` feature; names come
+  through `SiteService` (rule 3.3). *Why all sites (no limit):* there are only a few marketplaces.
+- **Why plain numbers (no "+N new"):** the cards show only totals; fields are added when the UI needs them.
+- **Tests:** `SiteDashboardServiceImplTest.overview_countsAllSitesAndPriceChangesOfLast24Hours`,
+  `overview_ranksSitesByProductsOnSale`. SQL verified against
+  PostgreSQL (488 460 price rows).
+
+### user
+- **Package:** `main.example.hisba_main.user` · **Table:** `users` · **Base paths:** `/api/users`, `/api/employees`
+- **Purpose:** accounts of the three kinds of people who use Hisba:
+  `CITIZEN` (fuqaro — self-registers by e-mail), `EMPLOYEE` (Raqobat qo'mitasi xodimi — never self-registers, created by
+  the super admin) and `ADMIN` (the **one** super admin — created from configuration, manages employees).
+- **`Role`** enum (`user/entity/`), stored as `STRING`. *Why one table with a role (not separate tables):* all kinds log
+  in the same way and will share permissions later; a role column is enough until their data differs.
+  **Adding a `Role` value:** Hibernate created the CHECK constraint `users_role_check` with the values that existed at
+  table creation, and `ddl-auto: update` never changes it; `db/users.sql` (Spring SQL init, after Hibernate DDL) drops and
+  re-creates it on every start — **add the new value there too**. Without it the first `ADMIN` insert failed.
+- **Entity and fields:**
+  | Field | Column | Type | Notes |
+  |---|---|---|---|
+  | email | `email` | varchar(254), not null, **unique** (`uk_users_email`) | trimmed + lower-cased (`common/util/Emails.normalize`) |
+  | passwordHash | `password_hash` | varchar(255), not null | `{bcrypt}…` from Spring's `DelegatingPasswordEncoder`; the raw password is never stored or logged |
+  | fullName | `full_name` | varchar(255), not null | |
+  | role | `role` | varchar(32), not null | `Role` |
+  | enabled | `enabled` | boolean, not null | `false` → cannot log in or refresh (set by the employee endpoints) |
+- **Mapper:** `UserMapper.toEntity(email, fullName, passwordHash, role)`, `applyUpdate(user, email, fullName, enabled)`,
+  `toResponse`, `toDetailsResponse`, `toCredentials`.
+- **Service (`UserService`, owner of `users`):** `existsByEmail`, `existsByRole`, `findCredentialsByEmail` →
+  `UserCredentials { user, passwordHash, enabled }` (for login only), `findActiveById`, `getById` (404), `findDetailsById`,
+  `search(role, q, enabled, page, size)`, `create(email, fullName, passwordHash, role)`, `update(id, email, fullName,
+  enabled)` (e-mail taken by another user → `409`), `updatePasswordHash(id, hash)` (writes follow rule 3.8),
+  `getReference` (FK for `refresh_tokens`, `fake_discounts.reviewed_by`).
+  *Why the service takes a password **hash**:* hashing is an auth concern; `users` only stores what it is given, so a
+  pending registration's hash is moved as is and the raw password exists only in the request.
+  *Why `UserCredentials` instead of the entity:* `auth` needs the hash, but the entity must not leave the `user` feature.
+- **Response DTOs:** `UserResponse { id, email, fullName, role }` (token responses, `/me`);
+  `UserDetailsResponse { id, email, fullName, role, enabled, createdAt, updatedAt }` and
+  `UserPageResponse { items, page, size, totalElements, totalPages }` (employee management).
+- **Endpoints:**
+  | Method | Path | Auth | Request | Response |
+  |---|---|---|---|---|
+  | `GET` | `/api/users/me` | any token | — | `200` `UserResponse`; no/invalid token → `401` |
+  | `POST` | `/api/employees` | `ADMIN` | `EmployeeCreateRequest { email, password (8–72), fullName }` | `201` `UserDetailsResponse` (role `EMPLOYEE`); e-mail taken → `409`; invalid → `400` |
+  | `GET` | `/api/employees` | `ADMIN` | `q` (part of e-mail or name, case-insensitive), `enabled`, `page` (0), `size` (1–100, default 20) | `200` `UserPageResponse`, newest first |
+  | `GET` | `/api/employees/{id}` | `ADMIN` | — | `200` `UserDetailsResponse`; not an employee → `404` |
+  | `PUT` | `/api/employees/{id}` | `ADMIN` | `EmployeeUpdateRequest { email, fullName, enabled, password? }` (`password` omitted = unchanged) | `200` `UserDetailsResponse`; e-mail taken → `409` |
+  | `DELETE` | `/api/employees/{id}` | `ADMIN` | — | `204`; the account is **deactivated**, not removed |
+  Without a token → `401`; a citizen or employee → `403` (`SecurityConfig`: `/api/employees/**` `hasRole("ADMIN")`).
+- **Employee management — how:** `EmployeeController` → `EmployeeService` (`EmployeeServiceImpl`) → `UserService` (all
+  writes) + `TokenService.revokeAllForUser` + `PasswordEncoder`. Only rows with role `EMPLOYEE` are visible (the admin and
+  citizens → `404`), so the admin cannot be edited or deactivated through these endpoints.
+  - Password: 8–72 characters (Bean Validation) **and** ≤ 72 UTF-8 bytes (`common/util/Passwords.fitsBcrypt`, shared with
+    `auth`), BCrypt-hashed before `UserService`.
+  - A new password or `enabled = false` **revokes all refresh tokens** of the employee (the access token still works until
+    it expires, ≤ 15 min).
+  - `DELETE` = `enabled = false` + all refresh tokens revoked; idempotent. *Why not a real delete:* other rows point to
+    the employee (`fake_discounts.reviewed_by`: who reviewed which case); deleting would break that history. An account
+    is re-activated with `PUT … "enabled": true`.
+  *Why a separate `EmployeeService` (not methods on `UserService`):* it needs `auth`'s `TokenService`, and
+  `TokenServiceImpl` already depends on `UserService` — putting it into `UserServiceImpl` would create a circular bean
+  dependency.
+- **Super admin (bootstrap):** `user/config/AdminBootstrapRunner` (`ApplicationRunner`) on start:
+  an `ADMIN` already exists → nothing (only **one** super admin; `ADMIN_*` is ignored and the password is **not** reset);
+  `ADMIN_EMAIL` / `ADMIN_PASSWORD` empty → warning, nothing; password shorter than 8 characters or over 72 bytes →
+  startup **fails** (misconfiguration must be visible); e-mail used by another account → warning, nothing; otherwise the
+  admin is created (`ADMIN_FULL_NAME`, default "Super admin"). After the first start the env variables can be removed.
+  *Why from configuration:* there is nobody to create the first admin through the API.
+  It replaces the earlier `EmployeeBootstrapRunner` (`EMPLOYEE_*`), removed on 2026-12-02 — employees are created by the
+  admin now.
+- **Tests:** `EmployeeServiceImplTest` (create + hash, `409`, 72-byte limit, only employees visible, password change and
+  deactivation revoke sessions), `AdminBootstrapRunnerTest` (one admin only, not configured, e-mail taken, short password).
+  Verified against PostgreSQL: admin bootstrap, `401`/`403`, create / duplicate `409` / validation `400` / list / get /
+  admin via `/employees` `404` / update e-mail + password (old password `401`) / delete → login `401`, refresh tokens
+  revoked.
+
+### auth
+- **Package:** `main.example.hisba_main.auth` · **Tables:** `pending_registrations`, `refresh_tokens` · **Base path:** `/api/auth`
+- **Purpose:** citizen registration with an e-mail (Gmail) code, login for all roles (`CITIZEN`, `EMPLOYEE`, `ADMIN`), JWT access tokens and
+  rotating refresh tokens.
+- **Endpoints** (all public; a `Bearer` header sent to `/api/auth/**` is ignored):
+  | Method | Path | Request | Response |
+  |---|---|---|---|
+  | `POST` | `/api/auth/register` | `RegisterRequest { email, password, fullName }` | `202` `RegistrationResponse { email, codeExpiresAt, resendAvailableAt }`; non-allowed domain / invalid body → `400`; e-mail registered → `409`; repeated within cooldown → `429` |
+  | `POST` | `/api/auth/register/resend` | `ResendCodeRequest { email }` | `202` `RegistrationResponse`; no pending registration → `404`; within cooldown → `429` |
+  | `POST` | `/api/auth/register/verify` | `VerifyRegistrationRequest { email, code }` | `201` `AuthTokenResponse` (account created and logged in); wrong / expired code or too many attempts → `400`; e-mail taken meanwhile → `409` |
+  | `POST` | `/api/auth/login` | `LoginRequest { email, password }` | `200` `AuthTokenResponse`; wrong e-mail/password or disabled user → `401` (same message for all) |
+  | `POST` | `/api/auth/refresh` | `RefreshTokenRequest { refreshToken }` | `200` `AuthTokenResponse` (new access **and** new refresh token); invalid/expired/revoked → `401` |
+  | `POST` | `/api/auth/logout` | `RefreshTokenRequest { refreshToken }` | `204` (idempotent, unknown token is ignored) |
+  `AuthTokenResponse { tokenType: "Bearer", accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt, user }`.
+- **Registration — how:** `AuthController` → `RegistrationService` (`RegistrationServiceImpl`):
+  1. `register`: e-mail normalized; domain must be in `REGISTRATION_ALLOWED_EMAIL_DOMAINS` (default `gmail.com`; empty =
+     any); password 8–72 characters **and** ≤ 72 UTF-8 bytes (BCrypt limit, `common/util/Passwords`); `UserService.existsByEmail` → `409`;
+     an older pending row of the same e-mail is replaced (only after the resend cooldown). A 6-digit code
+     (`SecureRandom`) is generated; password **and** code are stored BCrypt-hashed in `pending_registrations`; the code
+     is sent by `VerificationCodeSender`. The row is saved first and the e-mail sent inside the same transaction, so a
+     mail failure rolls the row back (`503`).
+  2. `verify`: code must be unexpired (`REGISTRATION_CODE_TTL`, 10 min) and attempts `< REGISTRATION_MAX_ATTEMPTS` (5);
+     a wrong code increments `attempts` (the transaction uses `noRollbackFor = BadRequestException` so the counter is
+     committed). Right code → `UserService.create(…, CITIZEN)` with the stored hash → pending row deleted →
+     `TokenService.issue` (the citizen is logged in right away).
+  3. `resend`: new code, `attempts = 0`, allowed once per `REGISTRATION_RESEND_COOLDOWN` (60 s).
+  *Why a separate `pending_registrations` table (not `users.enabled = false`):* unconfirmed e-mails never become
+  accounts, `users.email` stays unique for real people only, and an abandoned registration does not block the e-mail
+  (it is simply replaced). *Why hash the code:* a database leak must not reveal valid codes. *Why attempts + TTL:* a
+  6-digit code can be brute-forced without them.
+  *Not done yet:* expired pending rows are not cleaned up automatically (they are replaced on the next registration).
+- **E-mail sending (`VerificationCodeSender`):**
+  - `MailVerificationCodeSender` (`MAIL_ENABLED=true`) — Spring `JavaMailSender`, Gmail SMTP by default
+    (`MAIL_HOST=smtp.gmail.com`, `MAIL_PORT=587`, STARTTLS, `MAIL_USERNAME`, `MAIL_PASSWORD` = a Google **App Password**,
+    `MAIL_FROM` defaults to `MAIL_USERNAME`). Text is in Uzbek.
+  - `LoggingVerificationCodeSender` (`MAIL_ENABLED=false`, the default) — writes the code to the log at `WARN` instead of
+    sending. *Why:* local development and tests work without SMTP credentials. **Production must set `MAIL_ENABLED=true`.**
+- **Login — how:** `AuthService.login` → `UserService.findCredentialsByEmail` → enabled + `PasswordEncoder.matches` →
+  `TokenService.issue`. Same `401` message for unknown e-mail, wrong password and disabled user.
+  *Note:* there is no login rate limit / lockout yet.
+- **Tokens (`TokenService` / `TokenServiceImpl`):**
+  - **Access token:** JWT, HS256, signed with `JWT_SECRET` (≥ 32 bytes, checked at start), TTL `JWT_ACCESS_TOKEN_TTL`
+    (15 min). Claims: `iss` (`JWT_ISSUER`, `hisba-main`), `sub` = user id, `iat`, `exp`, `email`, `role`
+    (`CITIZEN`/`EMPLOYEE`). Not stored on the server.
+  - **Refresh token:** 32 random bytes (Base64URL), **not** a JWT; only its SHA-256 hash is stored in `refresh_tokens`
+    (`user_id` FK → `users`, `token_hash` unique, `expires_at`, `revoked_at`), TTL `JWT_REFRESH_TOKEN_TTL` (30 days).
+  - **Rotation:** every `/refresh` revokes the used token and issues a new pair. If a **revoked** token is used again,
+    all refresh tokens of that user are revoked (stolen-token detection) → `401`.
+  - **Logout:** revokes the given refresh token; the access token simply expires (≤ 15 min).
+  - **`revokeAllForUser(userId)`:** revokes every refresh token of a user; used when an employee is deactivated or gets a
+    new password (`EmployeeService`).
+  *Why HS256 with one secret:* only this service issues and verifies tokens; RSA keys and a JWKS endpoint are needed
+  only when another service must verify tokens itself. *Why short access + server-side refresh:* access tokens are
+  checked without a DB query, while logout / blocking still takes effect within 15 minutes.
+  *Why refresh tokens are hashed:* a database leak must not give working sessions.
+- **Security configuration (`auth/config/SecurityConfig`, `JwtConfig`, `AuthProperties`):**
+  - Spring Security, stateless (no session, no CSRF, no form/basic login); OAuth2 Resource Server validates the
+    `Authorization: Bearer` JWT (signature, `exp`, `iss`); the `role` claim becomes the authority `ROLE_<role>`.
+  - Access rules: `/api/auth/**` public; `/api/users/**` authenticated; `/api/employees/**` role `ADMIN`;
+    `/api/fake-discounts/**` roles `EMPLOYEE` and `ADMIN` (the super admin can see everything an employee sees)
+    (`401` without a token, `403` for a wrong role); **everything else is still public**
+    (sites, products, dashboards, Swagger) so the frontend and hisba-ai keep working. A request to those public
+    endpoints **with** an invalid/expired Bearer token gets `401` (the frontend must not send stale tokens).
+  - `BearerTokenResolver` ignores the header on `/api/auth/**`, so an expired access token never blocks login/refresh.
+  - CORS: `http.cors()` uses the existing `CorsConfig` (`WebMvcConfigurer`) — preflight verified.
+  - `PasswordEncoder` = `PasswordEncoderFactories.createDelegatingPasswordEncoder()` (BCrypt, `{bcrypt}` prefix allows
+    changing the algorithm later without breaking stored hashes).
+  - Swagger: security scheme `bearerAuth` (`OpenApiConfig.BEARER_AUTH`) — "Authorize" button in Swagger UI.
+- **Permissions (later):** roles are already in the token; adding permissions = a `permissions` claim (or a
+  role → permission table) + `@PreAuthorize` / `requestMatchers(...).hasRole(...)`. No such rules exist yet.
+- **Settings:**
+  | Env | Default | Purpose |
+  |---|---|---|
+  | `JWT_SECRET` | dev-only value in `application.yaml` | HS256 key, ≥ 32 bytes; **must be set in production** |
+  | `JWT_ISSUER` | `hisba-main` | `iss` claim |
+  | `JWT_ACCESS_TOKEN_TTL` / `JWT_REFRESH_TOKEN_TTL` | `15m` / `30d` | token lifetimes |
+  | `REGISTRATION_ALLOWED_EMAIL_DOMAINS` | `gmail.com` | comma-separated; empty = any domain |
+  | `REGISTRATION_CODE_TTL` / `REGISTRATION_RESEND_COOLDOWN` / `REGISTRATION_MAX_ATTEMPTS` | `10m` / `60s` / `5` | code rules |
+  | `MAIL_ENABLED` | `false` | `true` = send by SMTP, `false` = log the code |
+  | `MAIL_HOST` / `MAIL_PORT` / `MAIL_USERNAME` / `MAIL_PASSWORD` / `MAIL_FROM` | `smtp.gmail.com` / `587` / — / — / `MAIL_USERNAME` | SMTP |
+  | `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `ADMIN_FULL_NAME` | empty / empty / "Super admin" | the one super admin, created on start if no `ADMIN` exists (see `user`) |
+- **Tests:** `RegistrationServiceImplTest` (hashing, domain, 409, 72-byte limit, cooldown, wrong/expired code,
+  attempts, success), `TokenServiceImplTest` (JWT claims, hashed refresh token, rotation, reuse → revoke all,
+  expired/unknown/disabled), `AuthServiceImplTest`. The whole flow was also run against PostgreSQL with curl
+  (register → verify → me → login → refresh → reuse → logout, employee login, CORS preflight).
+- **Validation messages:** `spring.web.locale: en` + `locale-resolver: fixed`, so Bean Validation messages are always
+  English (otherwise they follow the server's JVM locale, e.g. Russian).
+
 ### Error handling (`common/exception/`)
-- **What:** `NotFoundException` → `404`, `BadRequestException` → `400`, `MethodArgumentTypeMismatchException`
+- **What:** `NotFoundException` → `404`, `BadRequestException` → `400`, `ConflictException` → `409`,
+  `UnauthorizedException` → `401`, `TooManyRequestsException` → `429`, `ServiceUnavailableException` (e.g. Kafka down) → `503`, `MailException` → `503`,
+  `MethodArgumentNotValidException` (`@Valid` body) → `400` with `field: message; …`, `MethodArgumentTypeMismatchException`
   (bad UUID/date in the URL) → `400`, `MissingServletRequestParameterException` (required query param missing) → `400`,
   `HttpMessageNotReadableException` (missing or malformed JSON body) → `400`; handled by `GlobalExceptionHandler` (`@RestControllerAdvice`) and returned as
   RFC 9457 `ProblemDetail` (`{"title","status","detail"}`).
@@ -686,6 +1092,12 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   call endpoints without Postman collections, and the spec can generate clients.
 - **Why in `common/config`:** API docs cover all features (rule 3.4).
 
+### Server port (`application.yaml` → `server.port`)
+- **What:** the application listens on port `8089` (env `SERVER_PORT`, default `8089`); the `Dockerfile` exposes `8089`.
+- **Why not the default `8080`:** `8080` is commonly taken by other local services; a fixed project port lets the
+  frontend and hisba-ai use one known address (`http://localhost:8089`). Env-configurable so another environment can
+  change it without a rebuild.
+
 ### Database configuration (`application.yaml` → `spring.datasource`, `spring.jpa`)
 - **What:** PostgreSQL connection and JPA/Hibernate settings.
 - **How:** every value comes from an environment variable with a local-dev default:
@@ -696,7 +1108,7 @@ The response travels back the same way: Entity → (in Service) Response DTO →
   | `DB_POOL_MAX_SIZE` / `DB_POOL_MIN_IDLE` | `10` / `2` | HikariCP pool (`hisba-main-pool`) |
   | `JPA_DDL_AUTO` | `update` | Hibernate schema handling |
   | `JPA_SHOW_SQL` | `false` | log SQL statements |
-| `DB_INIT_MODE` | `always` | run `db/extensions.sql` (`pg_trgm`) on start; `never` if a DBA manages extensions |
+| `DB_INIT_MODE` | `always` | run `db/extensions.sql` (`pg_trgm`), `db/fake-discounts.sql` (partial unique index) and `db/users.sql` (`users_role_check` with all `Role` values) on start, **after** Hibernate DDL (`spring.jpa.defer-datasource-initialization: true`); `never` if a DBA manages them |
 - **Why env variables:** real passwords never live in git; each environment (dev, docker, prod) sets its own.
 - **Why `ddl-auto: update` (for now):** there is no migration tool (Flyway/Liquibase) yet, so Hibernate creates
   tables, unique keys and CHECK constraints from the entities. Production must use `validate` (or `none`) once
@@ -767,6 +1179,16 @@ The response travels back the same way: Entity → (in Service) Response DTO →
 | 2026-11-28 | Price chart response DTOs as records: `ProductPriceHistoryChartResponse` → `ProductPriceHistorySeries` (per site) → `ProductPriceHistoryPoint` serialized as `[at, amount]` | Matches the frontend line-chart format directly; `null` amount = gap; money stays `BigDecimal` |
 | 2026-11-28 | Crawler message adds `site.logoUrl` and `product.brandImageUrl`; stored as `sites.logo_url` and `brands.image_url` (set on create, blank → null); returned in `SiteResponse.logoUrl` and `BrandResponse.imageUrl` | Frontend sidebar and brand lists show logos; URLs stored as given, images are not downloaded |
 | 2026-11-28 | ~~Site ↔ brand many-to-many via join entity `SiteBrand` (table `site_brands`)~~ (superseded below) | Brands must be listed per marketplace; join entity instead of `@ManyToMany` collections keeps the no-collections rule and own-service creation |
+| 2026-12-02 | "Xabar yuborish": `POST /api/fake-discounts/{id}/warning` publishes `WarningPromotionMessage` (case + full promotion details + sender) to the new Kafka topic `warning-promotion` (created by a `NewTopic` bean, key = case id, JSON string value); synchronous send with `acks=all` + idempotence, `503` when Kafka is down | hisba-ai consumes the warnings; the message carries everything so the AI needs no extra API call; the employee only gets success when the broker stored the message |
+| 2026-12-02 | Role `ADMIN`: one super admin created on start from `ADMIN_*` env (only if no admin exists); employee CRUD `/api/employees` for `ADMIN` only (create, list/search, get, update incl. password, `DELETE` = deactivate + revoke refresh tokens); `/api/fake-discounts` open to `ADMIN` too; `EmployeeBootstrapRunner` / `EMPLOYEE_*` removed; `PasswordPolicy` moved to `common/util/Passwords`; `TokenService.revokeAllForUser`; `db/users.sql` re-creates `users_role_check` | Owner: a super admin creates Competition Committee employees; deactivation instead of deletion keeps the review history (`fake_discounts.reviewed_by`); Hibernate does not update enum CHECK constraints, so the first `ADMIN` insert would have failed |
+| 2026-12-02 | `fake_discounts` reworked into **cases**: one row per violation (both rules in one row as flags), at most one open (`NEW`) case per product — repeats update it (`detections_count`) — guarded by a partial unique index; status `NEW → REVIEWED` with `reviewed_at` / `reviewed_by` / `review_note`; employee-only API `GET /api/fake-discounts`, `GET /{id}`, `POST /{id}/review`; old table dropped and rebuilt by the backfill | Owner: one illegal case must never be stored two or three times; an employee notifies the seller and marks the case reviewed themselves; only Competition Committee employees may see these cases |
+| 2026-12-02 | Daily fake discount cron `FakeDiscountScanJob` (`@Scheduled`, every 15 min 04:00–11:45 Tashkent): runs `scanAll()` once a day after hisba-crawler's 03:00 crawl has arrived and no price data came for 30 min; `@EnableScheduling` in `common/config/SchedulingConfig`; index `idx_price_history_created_at` | Owner asked for a daily check after the crawler; the crawler's end time varies and it sends no "finished" event, so the job waits for today's data and a quiet period instead of a fixed time |
+| 2026-12-02 | Fake discount detection: new `fakediscount` feature, table `fake_discounts` (product, site, promotion start row, type, evidence); rules `PRICE_RAISED_BEFORE_DISCOUNT` and `INFLATED_OLD_PRICE` against the 30-day in-stock window before the promotion start; checked in ingestion for every new price row and backfilled on startup (idempotent) | Owner asked to find artificial "raise then discount" and store product + site; the 30-day lowest-price reference is the common legal standard; evaluating only promotion starts keeps results stable and cheap |
+| 2026-12-02 | Promotions API: `GET /api/promotions` (active promotions, filters + sort + paging) and `GET /api/promotions/{id}` (details for hisba-ai: run, prices before it, 120-day history); promotion = run of consecutive on-sale observations, id = its start row; `ProductService.findResponsesByIds` added | "Aksiyalar" page and the "Batafsil" AI request; no new table — promotions are derived from price history, and the start-row id stays stable while the promotion lasts |
+| 2026-12-02 | Authentication: `user` feature (`users`, roles `CITIZEN`/`EMPLOYEE`) + `auth` feature (`pending_registrations`, `refresh_tokens`); citizens register with e-mail (Gmail only by default) + password + 6-digit e-mail code; employees cannot register (first one from `EMPLOYEE_*` env); JWT HS256 access token (15 min) + hashed rotating refresh token (30 days); existing API stays public, `/api/users/**` needs a token | Owner asked for Gmail + password registration and JWT; codes and refresh tokens are hashed so a DB leak gives no access; rotation detects stolen refresh tokens; permissions will be added on top of the role claim |
+| 2026-12-02 | Overview adds `promotionRanking` (all sites ranked by products on sale now, then average discount); `ProductPriceHistoryService.getPromotionsBySite` groups the latest price row per product by `site_id`, names via `SiteService` | "Top aksiya qilayotgan saytlar" card in the same request; SQL stays inside price-history data, site data through its own service |
+| 2026-12-02 | Server port `8089` (`server.port: ${SERVER_PORT:8089}`, Dockerfile `EXPOSE 8089`) | Fixed known address for frontend and hisba-ai; avoids the often-busy `8080` |
+| 2026-12-02 | Main dashboard cards: `GET /api/sites/overview` → `SitesOverviewResponse { products, sites, brands, priceChanges }` (all marketplaces, price changes in the last 24 hours); `countAll()` in `SiteService`/`ProductService`/`BrandService`, `ProductPriceHistoryService.countAllPriceChanges`; index `idx_price_history_scraped_at` | One request for the four top cards; each number comes from its owning service; the index keeps the all-sites period scan cheap |
 | 2026-11-29 | Product API for frontend/hisba-ai: `GET /api/products/{id}`, `GET /api/products/lookup` (QR: `externalId`, then `normalized_url`), `POST /api/products/search` (model key match levels + brand + `pg_trgm` name similarity → 0..1 score); `GET /api/product-price-history/{productId}?from&to` (every observation, ASC); `ProductResponse` record; `products.normalized_url` added and backfilled; `pg_trgm` via SQL init | hisba-ai identifies products by QR/photo and checks the legal price history; scores are tuned to its auto-select rule (≥ 0.85 and 0.1 ahead) so only model evidence auto-selects |
 | 2026-11-28 | Dashboard cards and chart merged into one endpoint `GET /api/sites/{siteId}/dashboard` → `SiteDashboardResponse` (old `/summary` and `/promotions` removed) | One request per page; cards and chart always share the same period |
 | 2026-11-28 | Site dashboard merged into the `site` feature (endpoints in `SiteController`, `SiteDashboardService` in `site/service`); separate `sitedashboard` package removed | A view of one site belongs to the `site` feature; no new feature packages for things without their own tables |

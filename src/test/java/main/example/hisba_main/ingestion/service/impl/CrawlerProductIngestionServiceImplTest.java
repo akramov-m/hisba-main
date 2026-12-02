@@ -1,6 +1,7 @@
 package main.example.hisba_main.ingestion.service.impl;
 
 import main.example.hisba_main.brand.service.BrandService;
+import main.example.hisba_main.fakediscount.service.FakeDiscountService;
 import main.example.hisba_main.ingestion.dto.CrawlerProductMessage;
 import main.example.hisba_main.product.service.ProductService;
 import main.example.hisba_main.productpricehistory.service.ProductPriceHistoryService;
@@ -44,6 +45,7 @@ class CrawlerProductIngestionServiceImplTest {
     private BrandService brandService;
     private ProductService productService;
     private ProductPriceHistoryService priceHistoryService;
+    private FakeDiscountService fakeDiscountService;
     private CrawlerProductIngestionServiceImpl service;
 
     @BeforeEach
@@ -53,7 +55,9 @@ class CrawlerProductIngestionServiceImplTest {
         when(brandService.findIdByName("Zalman")).thenReturn(Optional.of(BRAND_ID));
         productService = mock(ProductService.class);
         priceHistoryService = mock(ProductPriceHistoryService.class);
-        service = new CrawlerProductIngestionServiceImpl(siteService, brandService, productService, priceHistoryService);
+        fakeDiscountService = mock(FakeDiscountService.class);
+        service = new CrawlerProductIngestionServiceImpl(siteService, brandService, productService, priceHistoryService,
+                fakeDiscountService);
     }
 
     private CrawlerProductMessage message(String... parts) {
@@ -75,6 +79,30 @@ class CrawlerProductIngestionServiceImplTest {
         verify(siteService, never()).create(any());
         verify(productService, never()).create(any(), any(), any(), any());
         verify(priceHistoryService).create(PRODUCT_ID, message.price(), SCRAPED_AT);
+    }
+
+    @Test
+    void newPriceRow_checksLatestPromotionForFakeDiscount() {
+        CrawlerProductMessage message = fullMessage();
+        when(siteService.findIdByCode("openshop")).thenReturn(Optional.of(SITE_ID));
+        when(productService.findIdBySiteIdAndExternalId(SITE_ID, "111799")).thenReturn(Optional.of(PRODUCT_ID));
+        when(priceHistoryService.create(PRODUCT_ID, message.price(), SCRAPED_AT)).thenReturn(true);
+
+        service.ingest(message);
+
+        verify(fakeDiscountService).checkLatestPromotion(SITE_ID, PRODUCT_ID);
+    }
+
+    @Test
+    void duplicatePriceRow_doesNotCheckFakeDiscount() {
+        CrawlerProductMessage message = fullMessage();
+        when(siteService.findIdByCode("openshop")).thenReturn(Optional.of(SITE_ID));
+        when(productService.findIdBySiteIdAndExternalId(SITE_ID, "111799")).thenReturn(Optional.of(PRODUCT_ID));
+        when(priceHistoryService.create(PRODUCT_ID, message.price(), SCRAPED_AT)).thenReturn(false);
+
+        service.ingest(message);
+
+        verify(fakeDiscountService, never()).checkLatestPromotion(any(), any());
     }
 
     @Test

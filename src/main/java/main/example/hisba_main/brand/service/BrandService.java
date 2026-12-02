@@ -12,4 +12,6 @@ public interface BrandService {
     UUID create(String name, String imageUrl);
 
     Brand getReference(UUID brandId);
+
+    long countAll();
 }

@@ -1,0 +1,11 @@
+package main.example.hisba_main.productpricehistory.dto;
+
+import java.util.List;
+import java.util.UUID;
+
+public record ProductObservations(
+        UUID productId,
+        UUID siteId,
+        List<PriceObservation> observations
+) {
+}

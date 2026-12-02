@@ -1,5 +1,6 @@
 package main.example.hisba_main.site.service.impl;
 
+import main.example.hisba_main.brand.service.BrandService;
 import main.example.hisba_main.common.exception.NotFoundException;
 import main.example.hisba_main.product.dto.BrandCountStats;
 import main.example.hisba_main.product.dto.ProductCountStats;
@@ -7,16 +8,23 @@ import main.example.hisba_main.product.service.ProductService;
 import main.example.hisba_main.productpricehistory.dto.DailyPromotionStats;
 import main.example.hisba_main.productpricehistory.dto.PriceChangeStats;
 import main.example.hisba_main.productpricehistory.dto.PriceSnapshotStats;
+import main.example.hisba_main.productpricehistory.dto.SitePromotionStats;
 import main.example.hisba_main.productpricehistory.service.ProductPriceHistoryService;
 import main.example.hisba_main.site.dto.DashboardPeriod;
 import main.example.hisba_main.site.dto.SiteDashboardResponse;
+import main.example.hisba_main.site.dto.SiteResponse;
+import main.example.hisba_main.site.dto.SitesOverviewResponse;
+import main.example.hisba_main.site.dto.SitesOverviewResponse.PromotionRank;
 import main.example.hisba_main.site.service.DashboardPeriodResolver;
 import main.example.hisba_main.site.service.SiteService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.UUID;
@@ -29,22 +37,27 @@ import static org.mockito.Mockito.when;
 class SiteDashboardServiceImplTest {
 
     private static final UUID SITE_ID = UUID.randomUUID();
+    private static final Instant NOW = Instant.parse("2026-12-02T10:00:00Z");
     private static final DashboardPeriod PERIOD = new DashboardPeriod(
             LocalDate.parse("2026-11-26"), LocalDate.parse("2026-11-28"), ZoneId.of("Asia/Tashkent"));
 
+    private SiteService siteService;
+    private BrandService brandService;
     private ProductService productService;
     private ProductPriceHistoryService priceHistoryService;
     private SiteDashboardServiceImpl service;
 
     @BeforeEach
     void setUp() {
-        SiteService siteService = mock(SiteService.class);
+        siteService = mock(SiteService.class);
+        brandService = mock(BrandService.class);
         productService = mock(ProductService.class);
         priceHistoryService = mock(ProductPriceHistoryService.class);
         DashboardPeriodResolver resolver = mock(DashboardPeriodResolver.class);
         when(resolver.resolve(null, null)).thenReturn(PERIOD);
         when(siteService.existsById(SITE_ID)).thenReturn(true);
-        service = new SiteDashboardServiceImpl(siteService, productService, priceHistoryService, resolver);
+        service = new SiteDashboardServiceImpl(siteService, brandService, productService, priceHistoryService, resolver,
+                Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     @Test
@@ -102,5 +115,46 @@ class SiteDashboardServiceImplTest {
     void percent_ofEmptyTotalIsZero() {
         assertThat(SiteDashboardServiceImpl.percent(5, 0)).isEqualByComparingTo("0");
         assertThat(SiteDashboardServiceImpl.percent(1, 3)).isEqualByComparingTo("33.3");
+    }
+
+    @Test
+    void overview_countsAllSitesAndPriceChangesOfLast24Hours() {
+        Instant from = NOW.minusSeconds(24 * 3600);
+        when(productService.countAll()).thenReturn(12480L);
+        when(siteService.countAll()).thenReturn(3L);
+        when(brandService.countAll()).thenReturn(214L);
+        when(priceHistoryService.countAllPriceChanges(from, NOW)).thenReturn(new PriceChangeStats(40, 25));
+
+        SitesOverviewResponse overview = service.getOverview();
+
+        assertThat(overview.products()).isEqualTo(12480);
+        assertThat(overview.sites()).isEqualTo(3);
+        assertThat(overview.brands()).isEqualTo(214);
+        assertThat(overview.priceChanges()).isEqualTo(new SitesOverviewResponse.PriceChanges(65, 40, 25, from, NOW));
+        assertThat(overview.promotionRanking()).isEmpty();
+    }
+
+    @Test
+    void overview_ranksSitesByProductsOnSale() {
+        SiteResponse idea = new SiteResponse(UUID.randomUUID(), "Idea", null);
+        SiteResponse alif = new SiteResponse(UUID.randomUUID(), "Alif Shop", "https://alif.uz/logo.svg");
+        SiteResponse open = new SiteResponse(UUID.randomUUID(), "OpenShop", null);
+        SiteResponse empty = new SiteResponse(UUID.randomUUID(), "Books", null);
+        when(siteService.findAll()).thenReturn(List.of(alif, empty, idea, open));
+        when(priceHistoryService.countAllPriceChanges(NOW.minusSeconds(24 * 3600), NOW))
+                .thenReturn(new PriceChangeStats(0, 0));
+        when(priceHistoryService.getPromotionsBySite(NOW)).thenReturn(List.of(
+                new SitePromotionStats(alif.id(), 1800, 631, new BigDecimal("14.04")),
+                new SitePromotionStats(open.id(), 6179, 164, new BigDecimal("14.39")),
+                new SitePromotionStats(idea.id(), 1837, 164, new BigDecimal("20.00"))));
+
+        List<PromotionRank> ranking = service.getOverview().promotionRanking();
+
+        assertThat(ranking).extracting(PromotionRank::rank).containsExactly(1, 2, 3, 4);
+        assertThat(ranking).extracting(PromotionRank::name).containsExactly("Alif Shop", "Idea", "OpenShop", "Books");
+        assertThat(ranking.get(0)).isEqualTo(new PromotionRank(1, alif.id(), "Alif Shop", "https://alif.uz/logo.svg",
+                631, 1800, new BigDecimal("35.1"), new BigDecimal("14.0")));
+        assertThat(ranking.get(3)).isEqualTo(new PromotionRank(4, empty.id(), "Books", null, 0, 0,
+                new BigDecimal("0.0"), null));
     }
 }

@@ -1,6 +1,12 @@
+server:
+  port: ${SERVER_PORT:8089}
+
 spring:
   application:
     name: hisba-main
+  web:
+    locale: en
+    locale-resolver: fixed
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/hisbamain-db}
     username: ${DB_USERNAME:postgres}
@@ -14,8 +20,9 @@ spring:
   sql:
     init:
       mode: ${DB_INIT_MODE:always}
-      schema-locations: classpath:db/extensions.sql
+      schema-locations: classpath:db/extensions.sql,classpath:db/fake-discounts.sql,classpath:db/users.sql
   jpa:
+    defer-datasource-initialization: true
     open-in-view: false
     hibernate:
       ddl-auto: ${JPA_DDL_AUTO:update}
@@ -35,10 +42,66 @@ spring:
       auto-offset-reset: earliest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: 10000
+        request.timeout.ms: 5000
+        max.block.ms: 5000
     listener:
       concurrency: ${KAFKA_LISTENER_CONCURRENCY:1}
+  mail:
+    host: ${MAIL_HOST:smtp.gmail.com}
+    port: ${MAIL_PORT:587}
+    username: ${MAIL_USERNAME:}
+    password: ${MAIL_PASSWORD:}
+    properties:
+      mail:
+        smtp:
+          auth: true
+          starttls:
+            enable: true
+            required: true
+          connectiontimeout: 10000
+          timeout: 10000
+          writetimeout: 10000
 
 hisba:
+  auth:
+    jwt:
+      secret: ${JWT_SECRET:dev-only-jwt-secret-change-me-in-production-0123456789}
+      issuer: ${JWT_ISSUER:hisba-main}
+      access-token-ttl: ${JWT_ACCESS_TOKEN_TTL:15m}
+      refresh-token-ttl: ${JWT_REFRESH_TOKEN_TTL:30d}
+    registration:
+      allowed-email-domains: ${REGISTRATION_ALLOWED_EMAIL_DOMAINS:gmail.com}
+      code-ttl: ${REGISTRATION_CODE_TTL:10m}
+      resend-cooldown: ${REGISTRATION_RESEND_COOLDOWN:60s}
+      max-attempts: ${REGISTRATION_MAX_ATTEMPTS:5}
+    mail:
+      enabled: ${MAIL_ENABLED:false}
+      from: ${MAIL_FROM:${MAIL_USERNAME:}}
+  users:
+    bootstrap-admin:
+      email: ${ADMIN_EMAIL:}
+      password: ${ADMIN_PASSWORD:}
+      full-name: ${ADMIN_FULL_NAME:}
+  fake-discount:
+    window-days: ${FAKE_DISCOUNT_WINDOW_DAYS:30}
+    min-observations: ${FAKE_DISCOUNT_MIN_OBSERVATIONS:7}
+    min-raise-percent: ${FAKE_DISCOUNT_MIN_RAISE_PERCENT:5}
+    return-tolerance-percent: ${FAKE_DISCOUNT_RETURN_TOLERANCE_PERCENT:1}
+    old-price-tolerance-percent: ${FAKE_DISCOUNT_OLD_PRICE_TOLERANCE_PERCENT:5}
+    backfill-on-startup: ${FAKE_DISCOUNT_BACKFILL_ON_STARTUP:true}
+    scan:
+      enabled: ${FAKE_DISCOUNT_SCAN_ENABLED:true}
+      cron: ${FAKE_DISCOUNT_SCAN_CRON:0 */15 4-11 * * *}
+      zone: ${FAKE_DISCOUNT_SCAN_ZONE:Asia/Tashkent}
+      crawler-start: ${FAKE_DISCOUNT_CRAWLER_START:03:00}
+      quiet-period: ${FAKE_DISCOUNT_SCAN_QUIET_PERIOD:30m}
   dashboard:
     zone: ${DASHBOARD_ZONE:Asia/Tashkent}
     default-period-days: ${DASHBOARD_DEFAULT_PERIOD_DAYS:30}
@@ -48,6 +111,11 @@ hisba:
   kafka:
     topics:
       crawler-products: ${KAFKA_TOPIC_CRAWLER_PRODUCTS:product-crawler}
+    warning-promotion:
+      topic: ${KAFKA_TOPIC_WARNING_PROMOTION:warning-promotion}
+      partitions: ${KAFKA_TOPIC_WARNING_PROMOTION_PARTITIONS:1}
+      replicas: ${KAFKA_TOPIC_WARNING_PROMOTION_REPLICAS:1}
+      send-timeout: ${KAFKA_WARNING_PROMOTION_SEND_TIMEOUT:15s}
 
 springdoc:
   api-docs:

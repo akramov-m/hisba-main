@@ -49,4 +49,9 @@ public class BrandServiceImpl implements BrandService {
     public Brand getReference(UUID brandId) {
         return brandRepository.getReferenceById(brandId);
     }
+
+    @Override
+    public long countAll() {
+        return brandRepository.count();
+    }
 }

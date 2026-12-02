@@ -1,6 +1,7 @@
 package main.example.hisba_main.site.service.impl;
 
 import lombok.RequiredArgsConstructor;
+import main.example.hisba_main.brand.service.BrandService;
 import main.example.hisba_main.common.exception.NotFoundException;
 import main.example.hisba_main.product.dto.BrandCountStats;
 import main.example.hisba_main.product.dto.ProductCountStats;
@@ -8,6 +9,7 @@ import main.example.hisba_main.product.service.ProductService;
 import main.example.hisba_main.productpricehistory.dto.DailyPromotionStats;
 import main.example.hisba_main.productpricehistory.dto.PriceChangeStats;
 import main.example.hisba_main.productpricehistory.dto.PriceSnapshotStats;
+import main.example.hisba_main.productpricehistory.dto.SitePromotionStats;
 import main.example.hisba_main.productpricehistory.service.ProductPriceHistoryService;
 import main.example.hisba_main.site.dto.DashboardPeriod;
 import main.example.hisba_main.site.dto.SiteDashboardResponse;
@@ -16,6 +18,9 @@ import main.example.hisba_main.site.dto.SiteDashboardResponse.CountWithAdded;
 import main.example.hisba_main.site.dto.SiteDashboardResponse.CountWithShare;
 import main.example.hisba_main.site.dto.SiteDashboardResponse.PriceChanges;
 import main.example.hisba_main.site.dto.SiteDashboardResponse.PromotionDay;
+import main.example.hisba_main.site.dto.SiteResponse;
+import main.example.hisba_main.site.dto.SitesOverviewResponse;
+import main.example.hisba_main.site.dto.SitesOverviewResponse.PromotionRank;
 import main.example.hisba_main.site.service.DashboardPeriodResolver;
 import main.example.hisba_main.site.service.SiteDashboardService;
 import main.example.hisba_main.site.service.SiteService;
@@ -24,12 +29,17 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 @Service
 @RequiredArgsConstructor
@@ -38,11 +48,18 @@ public class SiteDashboardServiceImpl implements SiteDashboardService {
 
     static final int PERCENT_SCALE = 1;
     private static final BigDecimal HUNDRED = BigDecimal.valueOf(100);
+    static final Duration PRICE_CHANGES_WINDOW = Duration.ofHours(24);
+    private static final Comparator<PromotionRank> PROMOTION_ORDER = Comparator
+            .comparingLong(PromotionRank::onSaleProducts).reversed()
+            .thenComparing(PromotionRank::averageDiscountPercent, Comparator.nullsLast(Comparator.reverseOrder()))
+            .thenComparing(PromotionRank::name, String.CASE_INSENSITIVE_ORDER);
 
     private final SiteService siteService;
+    private final BrandService brandService;
     private final ProductService productService;
     private final ProductPriceHistoryService productPriceHistoryService;
     private final DashboardPeriodResolver periodResolver;
+    private final Clock clock;
 
     @Override
     public SiteDashboardResponse getDashboard(UUID siteId, LocalDate from, LocalDate to) {
@@ -71,6 +88,46 @@ public class SiteDashboardServiceImpl implements SiteDashboardService {
                 new CountWithShare(current.outOfStockProducts(), percent(current.outOfStockProducts(), products.total())),
                 new CountWithAdded(brands.total(), brands.added()),
                 promotionDays(period, daily));
+    }
+
+    @Override
+    public SitesOverviewResponse getOverview() {
+        Instant to = clock.instant();
+        Instant from = to.minus(PRICE_CHANGES_WINDOW);
+        PriceChangeStats changes = productPriceHistoryService.countAllPriceChanges(from, to);
+        return new SitesOverviewResponse(
+                productService.countAll(),
+                siteService.countAll(),
+                brandService.countAll(),
+                new SitesOverviewResponse.PriceChanges(changes.total(), changes.up(), changes.down(), from, to),
+                promotionRanking(siteService.findAll(), productPriceHistoryService.getPromotionsBySite(to)));
+    }
+
+    static List<PromotionRank> promotionRanking(List<SiteResponse> sites, List<SitePromotionStats> stats) {
+        Map<UUID, SitePromotionStats> statsBySite = stats.stream()
+                .collect(Collectors.toMap(SitePromotionStats::siteId, Function.identity()));
+        List<PromotionRank> unranked = sites.stream()
+                .map(site -> toRank(site, statsBySite.get(site.id())))
+                .sorted(PROMOTION_ORDER)
+                .toList();
+        return IntStream.range(0, unranked.size())
+                .mapToObj(i -> withRank(unranked.get(i), i + 1))
+                .toList();
+    }
+
+    private static PromotionRank toRank(SiteResponse site, SitePromotionStats stats) {
+        if (stats == null) {
+            return new PromotionRank(0, site.id(), site.name(), site.logoUrl(), 0, 0,
+                    BigDecimal.ZERO.setScale(PERCENT_SCALE), null);
+        }
+        BigDecimal average = stats.averageDiscountPercent() == null ? null : round(stats.averageDiscountPercent());
+        return new PromotionRank(0, site.id(), site.name(), site.logoUrl(), stats.onSaleProducts(),
+                stats.pricedProducts(), percent(stats.onSaleProducts(), stats.pricedProducts()), average);
+    }
+
+    private static PromotionRank withRank(PromotionRank r, int rank) {
+        return new PromotionRank(rank, r.siteId(), r.name(), r.logoUrl(), r.onSaleProducts(), r.pricedProducts(),
+                r.sharePercent(), r.averageDiscountPercent());
     }
 
     static List<PromotionDay> promotionDays(DashboardPeriod period, List<DailyPromotionStats> daily) {

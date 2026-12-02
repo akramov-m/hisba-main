@@ -7,9 +7,13 @@ import main.example.hisba_main.common.exception.NotFoundException;
 import main.example.hisba_main.product.service.ProductService;
 import main.example.hisba_main.productpricehistory.dto.DailyPromotionStats;
 import main.example.hisba_main.productpricehistory.dto.PriceChangeStats;
+import main.example.hisba_main.productpricehistory.dto.PriceObservation;
+import main.example.hisba_main.productpricehistory.dto.ProductObservations;
 import main.example.hisba_main.productpricehistory.dto.PriceSnapshotStats;
 import main.example.hisba_main.productpricehistory.dto.ProductPriceHistoryCreateRequest;
 import main.example.hisba_main.productpricehistory.dto.ProductPriceHistoryResponse;
+import main.example.hisba_main.productpricehistory.dto.ProductPriceObservation;
+import main.example.hisba_main.productpricehistory.dto.SitePromotionStats;
 import main.example.hisba_main.productpricehistory.entity.ProductPriceHistory;
 import main.example.hisba_main.productpricehistory.mapper.ProductPriceHistoryMapper;
 import main.example.hisba_main.productpricehistory.repository.PriceChangeView;
@@ -21,9 +25,13 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 @Slf4j
 @Service
@@ -77,6 +85,20 @@ public class ProductPriceHistoryServiceImpl implements ProductPriceHistoryServic
     }
 
     @Override
+    public PriceChangeStats countAllPriceChanges(Instant from, Instant to) {
+        PriceChangeView view = productPriceHistoryRepository.countAllPriceChanges(from, to);
+        return new PriceChangeStats(view.getUp(), view.getDown());
+    }
+
+    @Override
+    public List<SitePromotionStats> getPromotionsBySite(Instant at) {
+        return productPriceHistoryRepository.findPromotionsBySite(at).stream()
+                .map(view -> new SitePromotionStats(view.getSiteId(), view.getPricedProducts(),
+                        view.getOnSaleProducts(), view.getAverageDiscountPercent()))
+                .toList();
+    }
+
+    @Override
     public List<DailyPromotionStats> getDailyPromotions(UUID siteId, Instant from, Instant to, ZoneId zone) {
         return productPriceHistoryRepository.findDailyPromotions(siteId, from, to, zone.getId()).stream()
                 .map(view -> new DailyPromotionStats(view.getDay(), view.getObservedProducts(),
@@ -94,5 +116,43 @@ public class ProductPriceHistoryServiceImpl implements ProductPriceHistoryServic
         }
         return new ProductPriceHistoryResponse(productId,
                 productPriceHistoryRepository.findItems(productId, from, to));
+    }
+
+    @Override
+    public List<PriceObservation> findObservations(UUID productId) {
+        return productPriceHistoryRepository.findObservations(productId);
+    }
+
+    @Override
+    public void forEachProductObservations(Consumer<ProductObservations> consumer) {
+        try (Stream<ProductPriceObservation> rows = productPriceHistoryRepository.streamAllObservations()) {
+            UUID productId = null;
+            UUID siteId = null;
+            List<PriceObservation> observations = new ArrayList<>();
+            for (ProductPriceObservation row : (Iterable<ProductPriceObservation>) rows::iterator) {
+                if (!row.productId().equals(productId)) {
+                    if (productId != null) {
+                        consumer.accept(new ProductObservations(productId, siteId, observations));
+                    }
+                    productId = row.productId();
+                    siteId = row.siteId();
+                    observations = new ArrayList<>();
+                }
+                observations.add(row.toObservation());
+            }
+            if (productId != null) {
+                consumer.accept(new ProductObservations(productId, siteId, observations));
+            }
+        }
+    }
+
+    @Override
+    public ProductPriceHistory getReference(UUID priceHistoryId) {
+        return productPriceHistoryRepository.getReferenceById(priceHistoryId);
+    }
+
+    @Override
+    public Optional<Instant> findLastReceivedAt() {
+        return productPriceHistoryRepository.findLastCreatedAt();
     }
 }

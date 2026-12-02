@@ -19,4 +19,6 @@ public interface SiteService {
     List<SiteResponse> findAll();
 
     boolean existsById(UUID siteId);
+
+    long countAll();
 }

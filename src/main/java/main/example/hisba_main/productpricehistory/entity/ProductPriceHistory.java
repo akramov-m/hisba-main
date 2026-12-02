@@ -6,6 +6,7 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.FetchType;
+import jakarta.persistence.Index;
 import jakarta.persistence.UniqueConstraint;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
@@ -23,6 +24,10 @@ import java.time.Instant;
 @Table(name = "products_price_history",
         uniqueConstraints = @UniqueConstraint(name = "uk_price_history_product_scraped_at",
                 columnNames = {"product_id", "scraped_at"}),
+        indexes = {
+                @Index(name = "idx_price_history_scraped_at", columnList = "scraped_at"),
+                @Index(name = "idx_price_history_created_at", columnList = "created_at")
+        },
         check = {
                 @CheckConstraint(name = "ck_price_history_amount_positive", constraint = "amount > 0"),
                 @CheckConstraint(name = "ck_price_history_old_amount_positive",

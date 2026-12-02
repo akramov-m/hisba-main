@@ -8,6 +8,7 @@ import main.example.hisba_main.product.dto.ProductResponse;
 import main.example.hisba_main.product.entity.Product;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -28,7 +29,11 @@ public interface ProductService {
 
     ProductResponse getById(UUID productId);
 
+    List<ProductResponse> findResponsesByIds(Collection<UUID> productIds);
+
     ProductResponse lookup(String siteCode, String url, String externalId);
 
     boolean existsById(UUID productId);
+
+    long countAll();
 }

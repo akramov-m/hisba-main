@@ -3,6 +3,7 @@ package main.example.hisba_main.ingestion.service.impl;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import main.example.hisba_main.brand.service.BrandService;
+import main.example.hisba_main.fakediscount.service.FakeDiscountService;
 import main.example.hisba_main.ingestion.dto.CrawlerProductMessage;
 import main.example.hisba_main.ingestion.service.CrawlerProductIngestionService;
 import main.example.hisba_main.product.dto.ProductCreateRequest;
@@ -33,6 +34,7 @@ public class CrawlerProductIngestionServiceImpl implements CrawlerProductIngesti
     private final BrandService brandService;
     private final ProductService productService;
     private final ProductPriceHistoryService productPriceHistoryService;
+    private final FakeDiscountService fakeDiscountService;
 
     @Override
     @Transactional
@@ -54,7 +56,9 @@ public class CrawlerProductIngestionServiceImpl implements CrawlerProductIngesti
             return;
         }
 
-        productPriceHistoryService.create(productId, message.price(), message.scrapedAt());
+        if (productPriceHistoryService.create(productId, message.price(), message.scrapedAt())) {
+            fakeDiscountService.checkLatestPromotion(siteId, productId);
+        }
     }
 
     private UUID resolveBrandId(ProductCreateRequest product) {

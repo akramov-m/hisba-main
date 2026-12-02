@@ -13,5 +13,5 @@ WORKDIR /app
 RUN useradd --create-home --uid 1001 app
 COPY --from=build --chown=app:app /app/app.jar ./app.jar
 USER app
-EXPOSE 8080
+EXPOSE 8089
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "app.jar"]

@@ -1,19 +1,123 @@
 package main.example.hisba_main.productpricehistory.repository;
 
+import main.example.hisba_main.productpricehistory.dto.PriceObservation;
 import main.example.hisba_main.productpricehistory.dto.ProductPriceHistoryItem;
+import main.example.hisba_main.productpricehistory.dto.ProductPriceObservation;
 import main.example.hisba_main.productpricehistory.entity.ProductPriceHistory;
+import jakarta.persistence.QueryHint;
+import org.hibernate.jpa.HibernateHints;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.NativeQuery;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.jpa.repository.QueryHints;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 @Repository
 public interface ProductPriceHistoryRepository extends JpaRepository<ProductPriceHistory, UUID> {
+
+    String LATEST_ON_SALE = """
+            with latest as (
+                select p.id as product_id, p.site_id, l.scraped_at, l.amount, l.old_amount, l.currency,
+                       l.availability, d.discount
+                from products p
+                join lateral (select h.scraped_at, h.amount, h.old_amount, h.discount_percent, h.currency,
+                                     h.availability
+                              from products_price_history h
+                              where h.product_id = p.id
+                                and h.scraped_at <= :at
+                              order by h.scraped_at desc
+                              limit 1) l on true
+                cross join lateral (select case
+                                               when l.discount_percent > 0 then l.discount_percent
+                                               when l.old_amount > l.amount
+                                                   then round((l.old_amount - l.amount) * 100 / l.old_amount, 2)
+                                           end as discount) d
+                where d.discount is not null
+                  and d.discount >= :minDiscount
+                  and (cast(:siteId as uuid) is null or p.site_id = cast(:siteId as uuid))
+                  and (cast(:brandId as uuid) is null or p.brand_id = cast(:brandId as uuid))
+                  and (:q = '' or strpos(lower(p.name), lower(:q)) > 0)
+            )
+            """;
+
+    String PROMOTIONS = """
+            , promotions as (
+                select l.*, s.id as promotion_id, s.scraped_at as started_at
+                from latest l
+                cross join lateral (select h.id, h.scraped_at
+                                    from products_price_history h
+                                    where h.product_id = l.product_id
+                                      and h.scraped_at <= l.scraped_at
+                                      and h.scraped_at > coalesce(
+                                              (select max(n.scraped_at)
+                                               from products_price_history n
+                                               where n.product_id = l.product_id
+                                                 and n.scraped_at < l.scraped_at
+                                                 and not coalesce(n.discount_percent > 0 or n.old_amount > n.amount,
+                                                                  false)),
+                                              '-infinity')
+                                    order by h.scraped_at
+                                    limit 1) s
+            )
+            """;
+
+    @NativeQuery(LATEST_ON_SALE + PROMOTIONS + """
+            select o.promotion_id as "promotionId", o.product_id as "productId", o.site_id as "siteId",
+                   o.started_at as "startedAt", o.scraped_at as "lastSeenAt", o.amount as "amount",
+                   o.old_amount as "oldAmount", o.discount as "discountPercent", o.currency as "currency",
+                   o.availability as "availability"
+            from promotions o
+            order by case when :sort = 'DISCOUNT' then o.discount end desc nulls last,
+                     case when :sort = 'NEWEST' then o.started_at end desc nulls last,
+                     case when :sort = 'PRICE_ASC' then o.amount end asc nulls last,
+                     case when :sort = 'PRICE_DESC' then o.amount end desc nulls last,
+                     o.discount desc, o.product_id
+            limit :limit offset :offset""")
+    List<PromotionView> findActivePromotions(@Param("at") Instant at, @Param("siteId") UUID siteId,
+                                             @Param("brandId") UUID brandId, @Param("q") String q,
+                                             @Param("minDiscount") BigDecimal minDiscount,
+                                             @Param("sort") String sort, @Param("limit") int limit,
+                                             @Param("offset") long offset);
+
+    @NativeQuery(LATEST_ON_SALE + "select count(*) from latest")
+    long countActivePromotions(@Param("at") Instant at, @Param("siteId") UUID siteId,
+                               @Param("brandId") UUID brandId, @Param("q") String q,
+                               @Param("minDiscount") BigDecimal minDiscount);
+
+    @Query("""
+            select h.product.id as productId, h.product.site.id as siteId
+            from ProductPriceHistory h
+            where h.id = :id""")
+    Optional<PriceRowOwnerView> findOwnerById(@Param("id") UUID id);
+
+    @Query("""
+            select new main.example.hisba_main.productpricehistory.dto.PriceObservation(
+                h.id, h.scrapedAt, h.amount, h.oldAmount, h.discountPercent, h.currency, h.availability)
+            from ProductPriceHistory h
+            where h.product.id = :productId
+            order by h.scrapedAt""")
+    List<PriceObservation> findObservations(@Param("productId") UUID productId);
+
+    @QueryHints(@QueryHint(name = HibernateHints.HINT_FETCH_SIZE, value = "2000"))
+    @Query("""
+            select new main.example.hisba_main.productpricehistory.dto.ProductPriceObservation(
+                p.id, p.site.id, h.id, h.scrapedAt, h.amount, h.oldAmount, h.discountPercent, h.currency,
+                h.availability)
+            from ProductPriceHistory h
+            join h.product p
+            order by p.id, h.scrapedAt""")
+    Stream<ProductPriceObservation> streamAllObservations();
+
+    @Query("select max(h.createdAt) from ProductPriceHistory h")
+    Optional<Instant> findLastCreatedAt();
 
     boolean existsByProductIdAndScrapedAt(UUID productId, Instant scrapedAt);
 
@@ -68,6 +172,54 @@ public interface ProductPriceHistoryRepository extends JpaRepository<ProductPric
             where o.scraped_at >= :from""")
     PriceChangeView countPriceChanges(@Param("siteId") UUID siteId, @Param("from") Instant from,
                                       @Param("to") Instant to);
+
+    @NativeQuery("""
+            with period_rows as (
+                select h.product_id, h.amount, h.scraped_at
+                from products_price_history h
+                where h.scraped_at >= :from
+                  and h.scraped_at < :to
+            ),
+            previous_rows as (
+                select b.product_id, b.amount, b.scraped_at
+                from (select distinct r.product_id from period_rows r) p
+                join lateral (select h.product_id, h.amount, h.scraped_at
+                              from products_price_history h
+                              where h.product_id = p.product_id
+                                and h.scraped_at < :from
+                              order by h.scraped_at desc
+                              limit 1) b on true
+            ),
+            ordered as (
+                select r.scraped_at, r.amount,
+                       lag(r.amount) over (partition by r.product_id order by r.scraped_at) as previous_amount
+                from (select * from period_rows union all select * from previous_rows) r
+            )
+            select count(*) filter (where o.amount > o.previous_amount) as "up",
+                   count(*) filter (where o.amount < o.previous_amount) as "down"
+            from ordered o
+            where o.scraped_at >= :from""")
+    PriceChangeView countAllPriceChanges(@Param("from") Instant from, @Param("to") Instant to);
+
+    @NativeQuery("""
+            select p.site_id as "siteId",
+                   count(*) as "pricedProducts",
+                   count(d.discount) as "onSaleProducts",
+                   avg(d.discount) as "averageDiscountPercent"
+            from products p
+            join lateral (select h.amount, h.old_amount, h.discount_percent
+                          from products_price_history h
+                          where h.product_id = p.id
+                            and h.scraped_at < :at
+                          order by h.scraped_at desc
+                          limit 1) l on true
+            cross join lateral (select case
+                                           when l.discount_percent > 0 then l.discount_percent
+                                           when l.old_amount > l.amount
+                                               then (l.old_amount - l.amount) * 100 / l.old_amount
+                                       end as discount) d
+            group by p.site_id""")
+    List<SitePromotionView> findPromotionsBySite(@Param("at") Instant at);
 
     @NativeQuery("""
             with observed as (

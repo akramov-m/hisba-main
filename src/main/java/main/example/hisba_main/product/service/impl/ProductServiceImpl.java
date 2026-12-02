@@ -20,6 +20,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -92,6 +93,14 @@ public class ProductServiceImpl implements ProductService {
     }
 
     @Override
+    public List<ProductResponse> findResponsesByIds(Collection<UUID> productIds) {
+        if (productIds.isEmpty()) {
+            return List.of();
+        }
+        return productRepository.findResponsesByIds(productIds);
+    }
+
+    @Override
     public ProductResponse lookup(String siteCode, String url, String externalId) {
         if (isBlank(siteCode)) {
             throw new BadRequestException("siteCode is required");
@@ -115,6 +124,11 @@ public class ProductServiceImpl implements ProductService {
     @Override
     public boolean existsById(UUID productId) {
         return productRepository.existsById(productId);
+    }
+
+    @Override
+    public long countAll() {
+        return productRepository.count();
     }
 
     private static boolean isBlank(String value) {
